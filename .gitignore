@@ -23,3 +23,8 @@ Thumbs.db
 .DS_Store
 .idea/
 .vscode/
+
+# 安装包素材副本与发布产物（不入库）
+installer/assets/
+installer/output/
+release/
