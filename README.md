@@ -1,0 +1,189 @@
+# 极速下载器 · TurboFetch
+
+一个只做一件事的工具：把链接以尽可能快的速度下到本地。
+
+- 打包产物为免安装单文件 exe（内置 Python 运行时 + libtorrent，不依赖系统 Python）
+- 配置文件：`%APPDATA%\TurboFetch\config.json`（记住保存目录、连接数与自定义请求头）
+- 协议：**GPL-3.0-or-later**（见 [LICENSE](LICENSE)）
+
+## 支持的链接
+
+| 链接类型 | 例子 | 走哪条路 |
+| --- | --- | --- |
+| http / https 直链 | `https://cdn.example.com/a.zip` | 自研多连接分段引擎（本文下面所有调优都作用在这里） |
+| 磁力链接 | `magnet:?xt=urn:btih:...` | libtorrent 2.1.1，BT 原生多 peer 并发 |
+| 种子文件 | 把 `.torrent` 的本地路径粘进输入框 | 同上 |
+| 迅雷私有链接 | `thunder://QUFodHRw...` | 自动 base64 还原成真实 URL，再走多连接引擎 |
+| 网盘分享页 | `https://pan.baidu.com/s/...` | 网页端不签发直链，程序会明确告诉你去拉起网盘客户端 |
+| 网盘/迅雷客户端协议 | `baiduyunguanjia://...` | 交给系统里已注册的客户端处理 |
+| ed2k / ftp / sftp | — | 明确不支持，日志里给出原因（不假装能下） |
+
+## 为什么快
+
+| 手段 | 说明 |
+| --- | --- |
+| 多连接分段抢块 | 探测 `Range: bytes=0-0` 确认支持分段后，把文件切成约「连接数×4」个块，多个连接从共享队列抢块，先下完的立刻抢下一块，不出现某个连接提前空转 |
+| 连接复用 | 每条连接连续请求多个分段，TLS 握手只做一次，摊薄到可忽略 |
+| 自适应爬坡 | 起跑 8～10 条连接；若观测到「单连接平均速度 < 2 MB/s」且剩余量还大，每批 +4 条，最高爬到 24～32 条 —— 专治按连接限速的 CDN |
+| 预分配 + 定偏移直写 | 先把 .part 文件预分配到总大小，每个 worker 用独立 fd、seek 到自己的分段偏移顺序写，没有锁竞争、没有文件扩容开销 |
+| 关闭压缩 | `Accept-Encoding: identity`，省掉无谓的 gunzip CPU 开销 |
+| socket 调优 | `TCP_NODELAY` + 1 MB 接收缓冲 |
+| 1 MB 读写块 | 减少 syscall 次数，同时对进度刷新足够细 |
+
+## 实测（同一台机器、同一时间段）
+
+本地限速服务器（每连接 12 MB/s，120 MB 文件）：
+
+| 连接数 | 平均速度 |
+| --- | --- |
+| 1 | 11.4 MB/s |
+| 4 | 40.3 MB/s |
+| 8 | 58.2 MB/s |
+
+真实 CDN（Google，72.7 MB）：
+
+| 连接数 | 平均速度 |
+| --- | --- |
+| 1 | 14.1 MB/s |
+| 8 | 30.3 MB/s |
+| 16 | 28.1 MB/s |
+| 32 | 20.1 MB/s |
+
+结论：8 条左右就能把这台机器的链路吃满；再多在无限速的站上反而是负收益，所以默认「自动」按文件大小起跑 8～10 条，只在检测到单连接被掐速时才往上加。
+
+## BT / 磁力怎么跑
+
+BT 的"多连接"是协议自带的（一个种子里同时从几十上百个 peer 拉不同分片），所以这里不自己造分块逻辑，只用 libtorrent 做三件事：
+
+| 手段 | 说明 |
+| --- | --- |
+| 不限速 | `download_rate_limit = 0`、`upload_rate_limit = 0`，速度只受 peer 数和链路限制 |
+| 连接上限拉高 | `connections_limit` 默认 800（按界面连接数换算时 200～2000），`max_out_request_queue=500`，尽量把能连的 peer 都连上 |
+| 发现通道全开 | DHT + LSD（局域网发现）+ UPnP + NAT-PMP，四个公共 DHT 引导节点写进设置，listen 6881-6890 |
+| 完成即停做种 | 下完立刻停掉，不占上传带宽 |
+| 暂停 = 保留分片 | 分片留在原地，继续时重新加入种子，libtorrent 会校验已有分片再接着下 |
+
+实测（本地做种 + 打包版 exe，40 MB 单文件）：4 秒左右下完，md5 与做种端完全一致；同机 10 MB 磁力任务 1 秒完成。
+
+另外两项验证：
+- **暂停/继续**：60 MB 种子下到 30%（25.3 MB）暂停，用同一实例继续，最终 60 MB 完整性 md5 与源一致；
+- **`.torrent` 文件**（不走磁力，直接给文件路径）同样能下完且 md5 一致。
+
+公网种子的速度取决于做种人数，不承诺具体数字。
+
+## 网盘为什么不能当直链
+
+百度网盘分享页点"下载"时，网页端调的是 `api/sharedownload`，紧接着就去唤起 `baiduyunguanjia://`（客户端协议），分析日志里写的是 `execution_strategy=guanjia`（强制走客户端）。就算把签名参数拿去直接请求 dlink，返回也是 `{"errno":2,"show_msg":"请求失败"}` —— 签名和时间戳绑定，而且大文件非会员网页端本就不放行。
+
+所以网盘分享链接在这个工具里的定位是：**识别出来 → 明确提示 → 交回客户端**，而不是假装能下。
+
+## 403 / 防盗链：请求头
+
+有些直链明明没坏，服务器就是回 403（日志写「可能需要登录或防盗链」）。它要的是浏览器里的身份 —— Cookie、Referer、有时还要一致的 UA。所以按钮行里加了「请求头」。
+
+| 路径 | 怎么用 |
+| --- | --- |
+| 浏览器 cURL（推荐） | F12 → Network → 右键那条文件请求 → Copy as cURL，整段粘进输入框或「请求头」对话框，自动拆出 URL + 全部请求头 |
+| 手工填 | 「请求头」对话框里每行一个 `Key: Value`（Cookie / Referer / User-Agent …） |
+| 自动 Referer | `pan.baidu.com`、`pcs.baidu.com`、`d.pcs.baidu.com`、`aliyundrive.com`、`alipan.com`、`115.com`、`115cdn.com`、`cloud.189.cn` 这些域名自动补一个合理 Referer，手填的优先 |
+
+实现细节：`parse_curl()` 处理 Windows 的 `^`/`\` 续行；`parse_header_lines()` 会剔掉 `Range`、`Accept-Encoding`、`Host` 这类不该由用户接管的头，免得把分段请求弄坏；请求头同时作用于探测、单连接与每个分段的 Range 请求。
+
+带上 Cookie 仍 403 的三种真实原因：链接过期（`expires` / `sign` 通常几分钟就废）、Cookie 不属于这个账号或已失效、链接绑定了复制时的 IP / UA。另外网盘免费账号走任何第三方工具都会被账号级限速，跟连接数无关。
+
+### 百度网盘还必须换 UA（已内置）
+
+百度网页「复制链接」时自己的提示写着：**直接访问超过 50MB 文件的直链会导致服务器返回 403 错误，请修改用户代理(UA)为 `pan.baidu.com`**。所以引擎对 `pan` / `pcs` / `d.pcs.baidu.com`、`bj.bcebos.com` 及其 CDN 子域（后缀 `.pcs.baidu.com` / `.bcebos.com`）自动做三件事：`User-Agent: pan.baidu.com`、`Referer: https://pan.baidu.com/`、透传用户的 Cookie。浏览器 UA（Chrome/Edge 等）会被强制替换；只有用户自己填的 `pan.baidu.com` / `netdisk` 才保留。
+
+结论：百度网盘 dlink 要 **Cookie + UA + Referer 三样齐**，少一样就 403。这道规则由 `tests/header_bd_ua_test.py` 锁住（断言：`netdisk` 这类自定义 UA 保留、浏览器 UA 被强制换成 `pan.baidu.com`、同名头不发两遍、普通站点不受影响）。
+
+### 实测：百度网盘 dlink 本身可能是坏的（2026-11-09）
+
+用真账号（浏览器 Copy as cURL 拿到 2386 字符完整 Cookie）跑 `tools/baidu_probe.py`：
+
+| 检查项 | 结果 |
+|---|---|
+| Cookie 有效性（`xpan/nas?method=uinfo`） | OK，账号识别正常，**VIP 等级 0（免费账号）** |
+| 列目录 | `errno 0`，正常 |
+| 取 dlink（`xpan/file?method=filemetas&dlink=1`） | `errno 0`，返回 `d.pcs.baidu.com/file/…&rt=pr&sign=FDtAER-…&expires=8h` |
+| 用这条 dlink 下载 | **403 `{"error_code":31362,"error_msg":"sign error"}`**；UA 用 `pan.baidu.com` 和 Chrome 都一样 |
+| 把同一条 dlink 粘进浏览器地址栏 | **浏览器自己也 403，同一个 sign error** |
+| 换小文件（519 KB 的 jpg）重跑 | **一样 sign error** |
+| 兜底：老 PCS `method=download&path=` 接口 | **HTTP 206 能下，但 0.05 MB/s** |
+| 8 连接并发同一下载 | 总速仍 **0.05 MB/s**（完全不叠加） |
+
+三条结论：
+
+1. 403 不是本程序的问题：dlink 签发无效，浏览器打开也 403，跟请求头、UA、Cookie 都无关。
+2. 官方那句"超过 50MB 请把 UA 改成 `pan.baidu.com`"只是必要条件，改了对这条 dlink 也没用——小文件 519 KB 一样 sign error，说明不是 50MB 规则的事。
+3. 唯一真能下动的是 PCS `path` 接口，但百度对**免费账号**按账号封顶 ≈50 KB/s，**连接数无法叠加**（实测 8 连接总速不涨）。
+
+所以"第三方多线程下载器给百度网盘提速"在 VIP=0 的账号上不成立，瓶颈在账号带宽而不是引擎。复现方式：`python tools/baidu_probe.py curl.txt <fsid>`。
+
+验证方式：`tests/header_gate_test.py` 起一个「只认 Cookie + Referer，否则 403」的服务器（HTTP 1.0，带 Range），断言三件事 —— 不带头必然 403 失败、带头能下完且 md5 一致、两种解析器输出正确。当前 PASS。
+
+## 功能
+
+- 粘贴/多行批量链接，队列顺序下载（http 直链、磁力、种子路径、迅雷链接可混着贴）
+- 实时速度、剩余时间、连接数（BT 显示 peer 数）、每任务进度与状态
+- 暂停 / 继续（HTTP 断点存在 `.part` + `.part.json`；BT 保留分片重新校验后接着下）
+- 取消（HTTP 清掉半截文件；BT 连同已下分片一起删）
+- 同名文件自动加 ` (1)` 后缀，不会覆盖你已有的文件
+- 已存在同大小完整文件时直接跳过（幂等）
+- 双刃校验：结束前核对「各分段完成量之和」与远端总字节数，两者都对才改名成正式文件
+- 磁力链接在拿到元数据前显示「正在从 peer 获取种子元数据」，不会卡在 0%
+- 自定义请求头（Cookie / Referer / User-Agent / 任意头），支持直接粘贴浏览器 Copy as cURL，设置会被记住
+
+## 目录结构
+
+```
+TurboFetch/
+├─ src/engine.py        下载引擎（标准库实现）+ 链接类型识别 classify_link()
+├─ src/bt.py            BT 引擎（libtorrent 封装，接口与 Downloader 一致）
+├─ src/gui.py           tkinter 深色界面，按链接类型分流到两个引擎
+├─ tools/baidu_probe.py 百度网盘直链诊断脚本（账号 / 列目录 / dlink 实测 / 兜底测速）
+├─ tests/server.py      带 Range + 单连接限速的测试服务器
+├─ tests/bench.py       1/4/8/16/32 连接测速对比
+├─ tests/test_resume.py 暂停/继续 + md5 一致性验证
+├─ tests/debug_write.py 分段直写正确性调试
+├─ tests/bt_local_test.py      本地造种+做种+磁力下载自测（不依赖外网 peer）
+├─ tests/bt_resume_test.py      种子下到 30% 暂停→继续→md5 校验
+├─ tests/bt_seed_server.py      端到端 BT 测试的本地做种服务
+├─ tests/header_gate_test.py    只认 Cookie+Referer 的防盗链闸门测试
+├─ tests/header_bd_ua_test.py  百度 UA / Referer / 同名头规则测试
+├─ icon.py              生成 app.ico（仅打包时需要 PIL）
+├─ app.ico              程序图标（由 icon.py 生成）
+├─ README.md
+└─ LICENSE              GPL-3.0-or-later
+```
+
+## 从源码运行
+
+HTTP 下载与 GUI 只依赖 Python 标准库 + tkinter（Windows / macOS 自带）：
+
+```
+python src/gui.py
+```
+
+BT / 磁力功能需要 [libtorrent](https://github.com/arvidn/libtorrent)（`pip install libtorrent`）；没装时 BT 不可用，HTTP 下载不受影响。
+
+## 重新打包
+
+libtorrent 是单个 `.pyd`，必须显式收进包，否则打出来的 exe 一碰磁力就报"BT 引擎缺失"：
+
+```powershell
+python -m PyInstaller --clean --onefile --noconsole --icon app.ico `
+  --name TurboFetch --hidden-import libtorrent --collect-all libtorrent `
+  --distpath dist --workpath build --specpath build src\gui.py
+```
+
+注意：`--specpath build` 时 `--icon app.ico` 会被解析成 `build\app.ico` 而报 FileNotFoundError，icon 必须给绝对路径。
+
+## 命令行传链（可选）
+
+```
+TurboFetch.exe "https://example.com/file.zip"
+TurboFetch.exe "magnet:?xt=urn:btih:..."
+```
+
+启动后链接会预填进输入框。
