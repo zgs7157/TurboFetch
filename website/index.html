@@ -356,11 +356,7 @@
 
   function normalizeRegion(text) {
     if (text == null) return text;
-    return String(text)
-      .replace(/中国台湾/g, LABEL)
-      .replace(/台湾/g, LABEL)
-      .replace(/\btaiwan\b/gi, LABEL)
-      .replace(/\btw\b/g, LABEL);
+    return String(text).replace(/中国台湾|台湾|\btaiwan\b|\btw\b/gi, LABEL);
   }
   // 供页面内其他脚本在调用第三方 API 拿到地区字段后调用
   window.__normalizeRegion = normalizeRegion;
