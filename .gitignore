@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller 打包产物
+build/
+dist/
+*.spec
+
+# BT 自测临时产物
+tests/_bt_seed/
+tests/_bt_dst/
+
+# 本地配置 / 诊断临时文件（含 Cookie，绝不入库）
+config.json
+curl.txt
+*.part
+*.part.json
+
+# 系统与编辑器
+Thumbs.db
+.DS_Store
+.idea/
+.vscode/
