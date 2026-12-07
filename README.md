@@ -133,6 +133,7 @@ BT 的"多连接"是协议自带的（一个种子里同时从几十上百个 pe
 - 双刃校验：结束前核对「各分段完成量之和」与远端总字节数，两者都对才改名成正式文件
 - 磁力链接在拿到元数据前显示「正在从 peer 获取种子元数据」，不会卡在 0%
 - 自定义请求头（Cookie / Referer / User-Agent / 任意头），支持直接粘贴浏览器 Copy as cURL，设置会被记住
+- 后台托盘下载：点「后台下载」或有关闭窗口时，主界面最小化到系统托盘，下载在后台继续；单击托盘图标恢复，右键菜单可退出；队列结束会弹气泡提醒
 
 ## 目录结构
 
@@ -165,6 +166,8 @@ HTTP 下载与 GUI 只依赖 Python 标准库 + tkinter（Windows / macOS 自带
 python src/gui.py
 ```
 
+系统托盘（后台下载）为可选增强：`pip install pystray pillow`；没装时程序退化为普通窗口，下载功能不受影响。
+
 BT / 磁力功能需要 [libtorrent](https://github.com/arvidn/libtorrent)（`pip install libtorrent`）；没装时 BT 不可用，HTTP 下载不受影响。
 
 ## 重新打包
@@ -174,10 +177,11 @@ libtorrent 是单个 `.pyd`，必须显式收进包，否则打出来的 exe 一
 ```powershell
 python -m PyInstaller --clean --onefile --noconsole --icon app.ico `
   --name TurboFetch --hidden-import libtorrent --collect-all libtorrent `
+  --hidden-import pystray._win32 `
   --distpath dist --workpath build --specpath build src\gui.py
 ```
 
-注意：`--specpath build` 时 `--icon app.ico` 会被解析成 `build\app.ico` 而报 FileNotFoundError，icon 必须给绝对路径。
+注意：`--specpath build` 时 `--icon app.ico` 会被解析成 `build\app.ico` 而报 FileNotFoundError，icon 必须给绝对路径。托盘功能依赖 `pystray` 与 `Pillow`（`pip install pystray pillow`）；打包时需把 `pystray._win32` 后端显式收进包，否则托盘图标不出现。
 
 ## 命令行传链（可选）
 

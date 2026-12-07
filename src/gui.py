@@ -23,6 +23,17 @@ except Exception as _e:          # 打包缺 libtorrent 时 BT 不可用，但 H
 else:
     _BT_IMPORT_ERR = ""
 
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+except Exception as _e:          # 缺托盘依赖时退化为普通窗口，下载功能不受影响
+    pystray = None
+    Image = None
+    ImageDraw = None
+    _TRAY_IMPORT_ERR = f"{type(_e).__name__}: {_e}"
+else:
+    _TRAY_IMPORT_ERR = ""
+
 APP_NAME = "极速下载器"
 APP_EN = "TurboFetch"
 ACCENT = "#3fb950"
@@ -60,12 +71,17 @@ class App:
         self.current: Task | None = None
         self.worker: threading.Thread | None = None
         self.stop_flag = threading.Event()
+        self.tray = None
+        self._exiting = False
+        self._hidden = False
+        self._idle_notified = False
         cfg = self._load_cfg()
         self.dir_var = tk.StringVar(value=cfg.get("dir") or self._default_dir())
         self.conn_var = tk.StringVar(value=cfg.get("conn") or "自动（按文件大小）")
         self.extra_headers: dict = cfg.get("headers") or {}
 
         self._build_ui()
+        self._init_tray()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._poll()
 
@@ -89,13 +105,105 @@ class App:
             pass
 
     def on_close(self):
+        if self._exiting:
+            return
+        # 有任务在跑 / 排队 / 已暂停：关窗不等于退出，转入托盘后台继续下载
+        if self._has_active_task():
+            self._minimize_to_tray()
+            self._log("已转入系统托盘后台下载，单击托盘图标可恢复；右键菜单可退出")
+            if self.tray is not None:
+                try:
+                    self.tray.notify("下载在后台继续进行，单击托盘图标恢复主界面。", APP_NAME)
+                except Exception:
+                    pass
+            return
+        self._real_quit()
+
+    def _real_quit(self):
+        if self._exiting:
+            return
+        self._exiting = True
         self._save_cfg()
         try:
             if self.current and self.current.down:
                 self.current.down.pause()
         except Exception:
             pass
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
         self.root.destroy()
+
+    # ---------------- 系统托盘 / 后台下载 ----------------
+    def _has_active_task(self) -> bool:
+        return any(t.status in ("排队中", "下载中", "已暂停") for t in self.tasks)
+
+    def _tray_icon_image(self):
+        if Image is None or ImageDraw is None:
+            return None
+        img = Image.new("RGBA", (32, 32), (13, 17, 23, 255))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([1, 1, 31, 31], radius=7, outline=(35, 43, 54, 255), width=1)
+        # 向下箭头（绿色）
+        d.polygon([(16, 25), (9, 15), (13, 15), (13, 9), (19, 9), (19, 15), (23, 15)],
+                  fill=(63, 185, 80, 255))
+        # 底部横线（蓝色）
+        d.rounded_rectangle([9, 27, 23, 29], radius=2, fill=(47, 129, 247, 255))
+        return img
+
+    def _init_tray(self):
+        if pystray is None:
+            return
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem("显示主界面", self._tray_show, default=True),
+                pystray.MenuItem("退出", self._tray_quit),
+            )
+            self.tray = pystray.Icon(APP_EN, self._tray_icon_image(), APP_NAME, menu)
+            self.tray.run_detached()
+        except Exception as e:
+            self.tray = None
+            self._log(f"系统托盘不可用：{e}")
+
+    def _minimize_to_tray(self):
+        if self.tray is None:
+            self.root.iconify()
+            return
+        self._hidden = True
+        self.root.withdraw()
+        self._refresh_tray_tip()
+
+    def _restore_window(self):
+        self._hidden = False
+        self.root.deiconify()
+        try:
+            self.root.lift()
+            self.root.focus_force()
+            self.root.attributes("-topmost", True)
+            self.root.attributes("-topmost", False)
+        except tk.TclError:
+            pass
+
+    def _tray_show(self, *_args):
+        # 托盘线程回调，切回 tkinter 主线程操作窗口
+        self.root.after(0, self._restore_window)
+
+    def _tray_quit(self, *_args):
+        self.root.after(0, self._real_quit)
+
+    def _refresh_tray_tip(self):
+        if self.tray is None:
+            return
+        try:
+            cur = self.current
+            if cur and cur.down and cur.down.status in ("running", "probing"):
+                self.tray.title = f"{APP_NAME} · {cur.status} · {fmt_speed(cur.speed)}"
+            else:
+                self.tray.title = APP_NAME
+        except Exception:
+            pass
 
     # ---------------- 界面 ----------------
     def _default_dir(self) -> str:
@@ -189,6 +297,8 @@ class App:
         self.btn_pause.pack(side="left", padx=8)
         self.btn_cancel = self._button(row3, "取消", self.cancel, PANEL, FG, w=8)
         self.btn_cancel.pack(side="left")
+        self.btn_tray = self._button(row3, "后台下载", self._minimize_to_tray, PANEL, FG, w=11)
+        self.btn_tray.pack(side="left", padx=8)
         self.btn_headers = self._button(row3, "请求头", self.edit_headers, PANEL, FG, w=10)
         self.btn_headers.pack(side="left", padx=8)
         self._sync_header_btn()
@@ -723,6 +833,17 @@ class App:
             if not any(t.status == "下载中" for t in self.tasks):
                 self.speed_big.configure(text="0.00 MB/s", fg=DIM)
 
+        self._refresh_tray_tip()
+        if self._hidden and self.tray is not None:
+            if self._has_active_task():
+                self._idle_notified = False
+            elif self.tasks and not self._idle_notified:
+                try:
+                    self.tray.notify("队列任务已结束，单击图标查看结果。", APP_NAME)
+                except Exception:
+                    pass
+                self._idle_notified = True
+
         self.root.after(120, self._poll)
 
     def _display_name(self, t: Task) -> str:
@@ -770,7 +891,14 @@ def main():
             if a.lower().startswith(("http://", "https://", "magnet:", "thunder://"))]
     if args:
         app.url_text.insert("1.0", "\n".join(args))
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        if getattr(app, "tray", None) is not None:
+            try:
+                app.tray.stop()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
