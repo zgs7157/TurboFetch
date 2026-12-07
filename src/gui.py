@@ -48,12 +48,17 @@ WARN = "#d29922"
 ERR = "#f85149"
 CFG_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
                         "TurboFetch", "config.json")
+TASKS_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
+                          "TurboFetch", "tasks.json")
+# 这些状态视为“未完成”，需要落盘并在下次启动时恢复
+ACTIVE_STATES = ("排队中", "下载中", "已暂停")
 
 
 class Task:
-    def __init__(self, url: str, kind: str = "http"):
+    def __init__(self, url: str, kind: str = "http", dir: str = ""):
         self.url = url
         self.kind = kind
+        self.dir = dir or ""
         self.down = None
         self.status = "排队中"
         self.done = 0
@@ -79,11 +84,17 @@ class App:
         self.dir_var = tk.StringVar(value=cfg.get("dir") or self._default_dir())
         self.conn_var = tk.StringVar(value=cfg.get("conn") or "自动（按文件大小）")
         self.extra_headers: dict = cfg.get("headers") or {}
+        self._last_task_save = 0.0
 
+        self._restore_tasks()
         self._build_ui()
         self._init_tray()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._refresh_tree()
         self._poll()
+        # 重启后自动接着下载上次排队中的任务；已暂停的保留状态，等用户点继续
+        if any(t.status == "排队中" for t in self.tasks):
+            self._kick_queue()
 
     # ---------------- 配置 ----------------
     @staticmethod
@@ -103,6 +114,53 @@ class App:
                           f, ensure_ascii=False)
         except Exception:
             pass
+
+    # ---------------- 任务队列持久化（断电重启恢复） ----------------
+    @staticmethod
+    def _is_open(t: Task) -> bool:
+        return t.status in ACTIVE_STATES or t.status.startswith("失败")
+
+    def _save_tasks(self):
+        """把未完成任务序列化到 tasks.json；已完成 / 已取消的不落盘。"""
+        try:
+            os.makedirs(os.path.dirname(TASKS_PATH), exist_ok=True)
+            data = {"tasks": [
+                {"url": t.url, "kind": t.kind, "dir": t.dir, "status": t.status,
+                 "done": t.done, "total": t.total, "name": t.name, "error": t.error}
+                for t in self.tasks if self._is_open(t)
+            ]}
+            tmp = TASKS_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, TASKS_PATH)
+        except Exception:
+            pass
+
+    def _restore_tasks(self):
+        """启动时读回上次未完成的任务；进程已死的“下载中”回退为暂停，保留断点待续。"""
+        try:
+            with open(TASKS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return
+        for item in data.get("tasks", []):
+            url = (item.get("url") or "").strip()
+            if not url:
+                continue
+            kind = item.get("kind") or "http"
+            d = item.get("dir") or ""
+            if not d or not os.path.isdir(d):
+                d = self.dir_var.get() or self._default_dir()
+            t = Task(url, kind, d)
+            t.done = int(item.get("done") or 0)
+            t.total = int(item.get("total") or 0)
+            t.name = item.get("name") or ""
+            t.error = item.get("error") or ""
+            st = item.get("status") or "排队中"
+            if st == "下载中":
+                st = "已暂停"
+            t.status = st
+            self.tasks.append(t)
 
     def on_close(self):
         if self._exiting:
@@ -124,6 +182,7 @@ class App:
             return
         self._exiting = True
         self._save_cfg()
+        self._save_tasks()
         try:
             if self.current and self.current.down:
                 self.current.down.pause()
@@ -405,6 +464,7 @@ class App:
             return
         self.tasks.clear()
         self._refresh_tree()
+        self._save_tasks()
 
     def _conns(self) -> int:
         v = self.conn_var.get()
@@ -617,10 +677,11 @@ class App:
                 continue
             if any(t.url == val and t.status in ("排队中", "下载中", "已暂停") for t in self.tasks):
                 continue
-            self.tasks.append(Task(val, kind))
+            self.tasks.append(Task(val, kind, d))
             added += 1
         self.url_text.delete("1.0", "end")
         self._refresh_tree()
+        self._save_tasks()
         if added:
             self._kick_queue()
             self.statusbar.configure(text=f"队列共 {len(self.tasks)} 个任务")
@@ -689,6 +750,7 @@ class App:
             self._log("继续下载（沿用断点）")
             self._kick_queue()
         self._refresh_tree()
+        self._save_tasks()
 
     def _kick_queue(self):
         if not self.worker or not self.worker.is_alive():
@@ -704,6 +766,7 @@ class App:
             if t.status in ("排队中", "已暂停"):
                 t.status = "已取消"
         self._refresh_tree()
+        self._save_tasks()
 
     # ---------------- 队列执行 ----------------
     def _run_queue(self):
@@ -725,7 +788,7 @@ class App:
                         self.q.put(("task", nxt))
                         continue
                     nxt.down = BtDownloader(
-                        nxt.url, self.dir_var.get(), connections=self._conns(),
+                        nxt.url, nxt.dir or self.dir_var.get(), connections=self._conns(),
                         sink=lambda lvl, txt: self.q.put(("log", txt)))
                 else:
                     hdrs = self._headers()
@@ -734,7 +797,7 @@ class App:
                     else:
                         self.q.put(("log", "本次任务未设请求头 —— 需要登录/防盗链的站点必然 403"))
                     nxt.down = Downloader(
-                        nxt.url, self.dir_var.get(), connections=self._conns(),
+                        nxt.url, nxt.dir or self.dir_var.get(), connections=self._conns(),
                         sink=lambda lvl, txt: self.q.put(("log", txt)),
                         headers=hdrs)
             d = nxt.down
@@ -778,6 +841,7 @@ class App:
                     self._log(payload)
                 elif kind == "task":
                     self._refresh_tree()
+                    self._save_tasks()
                 elif kind == "idle":
                     if self.current is None:
                         self.bar.configure(value=0)
@@ -843,6 +907,10 @@ class App:
                 except Exception:
                     pass
                 self._idle_notified = True
+
+        if time.time() - self._last_task_save >= 2:
+            self._last_task_save = time.time()
+            self._save_tasks()
 
         self.root.after(120, self._poll)
 

@@ -649,21 +649,48 @@ class Downloader:
             self._meta_stop.set()
             self.active_conns = 0
 
+    def _part_is_old_resume(self, cand: str) -> bool:
+        """判断 cand 旁的 .part 是不是本程序上次退出留下的旧断点（可续传）。
+
+        双开同链接时，另一进程正在写的分片 mtime 很新、且 meta 可能还没落下；
+        这种情况不能沿用，必须避让改名，避免两个进程写同一个 .part。
+        """
+        part = cand + ".part"
+        meta = part + ".json"
+        if not os.path.exists(part):
+            return False
+        try:
+            with open(meta, "r", encoding="utf-8") as f:
+                m = json.load(f)
+        except Exception:
+            return False  # 无 meta：视为他者占用或损坏残留，不复用
+        if m.get("url") != self.url:
+            return False
+        if self.total and int(m.get("total", -1)) != int(self.total):
+            return False
+        try:
+            age = time.time() - os.path.getmtime(part)
+        except OSError:
+            return False
+        return age > 30  # 30 秒内被写过，认为有进程正在下载，避让
+
     def _unique_path(self, name: str) -> str:
-        """同名文件时避免覆盖用户已有文件；若已有同名且大小一致的完整文件则复用（幂等跳过）。"""
+        """同名文件避让：成品完整则复用跳过；旧断点沿用；其余在主名后加 (1)(2)。"""
         base, ext = os.path.splitext(name)
         cand = os.path.join(self.dest_dir, name)
         for i in range(1, 60):
-            if not os.path.exists(cand):
+            if os.path.exists(cand):
+                # 已有成品：大小一致才幂等跳过复用，不同文件不覆盖
+                try:
+                    if self.total and os.path.getsize(cand) == self.total:
+                        return cand
+                except OSError:
+                    pass
+            elif not os.path.exists(cand + ".part"):
                 return cand
-            if os.path.exists(cand + ".part"):
-                # 上次未下完的同名文件，沿用它的断点
+            elif self._part_is_old_resume(cand):
                 return cand
-            try:
-                if self.total and os.path.getsize(cand) == self.total:
-                    return cand
-            except OSError:
-                pass
+            # 成品被占 / 他者活跃分片占用：换下一个序号
             cand = os.path.join(self.dest_dir, f"{base} ({i}){ext}")
         raise DownloadError("同名文件过多，请清理目录后重试")
 

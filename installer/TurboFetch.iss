@@ -1,7 +1,7 @@
 ; TurboFetch 安装包脚本（Inno Setup 6）
 #define MyAppName "极速下载器"
 #define MyAppNameEn "TurboFetch"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "zgs7157"
 #define MyAppExe "TurboFetch.exe"
 
