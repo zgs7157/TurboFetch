@@ -3,7 +3,7 @@
 一个只做一件事的工具：把链接以尽可能快的速度下到本地。
 
 - 打包产物为免安装单文件 exe（内置 Python 运行时 + libtorrent，不依赖系统 Python）
-- 配置文件：`%APPDATA%\TurboFetch\config.json`（保存目录、连接数与自定义请求头）；`tasks.json`（未完成任务队列，断电重启后自动恢复）
+- 配置文件：程序目录下的 `data\config.json`（保存目录、连接数、自定义请求头、扩展配对地址与 token）；`data\tasks.json`（未完成任务队列，断电重启后自动恢复）。配置跟随程序所在盘，装在 D 盘就不会往 C 盘写；程序目录不可写时回退 `%APPDATA%\TurboFetch`，老版本升级会自动把旧配置搬过来
 - 协议：**GPL-3.0-or-later**（见 [LICENSE](LICENSE)）
 
 ## 支持的链接
@@ -134,6 +134,7 @@ BT 的"多连接"是协议自带的（一个种子里同时从几十上百个 pe
 - 双刃校验：结束前核对「各分段完成量之和」与远端总字节数，两者都对才改名成正式文件
 - 磁力链接在拿到元数据前显示「正在从 peer 获取种子元数据」，不会卡在 0%
 - 自定义请求头（Cookie / Referer / User-Agent / 任意头），支持直接粘贴浏览器 Copy as cURL，设置会被记住
+- 手机遥控端：局域网或公网隧道（Cloudflare quick tunnel / Serveo 自动回退）都能连，手机 / 云手机看进度、加链接、暂停继续
 - 后台托盘下载：点「后台下载」或有关闭窗口时，主界面最小化到系统托盘，下载在后台继续；单击托盘图标恢复，右键菜单可退出；队列结束会弹气泡提醒
 
 ## 目录结构
@@ -143,6 +144,9 @@ TurboFetch/
 ├─ src/engine.py        下载引擎（标准库实现）+ 链接类型识别 classify_link()
 ├─ src/bt.py            BT 引擎（libtorrent 封装，接口与 Downloader 一致）
 ├─ src/gui.py           tkinter 深色界面，按链接类型分流到两个引擎
+├─ src/ext_server.py    浏览器扩展 / 手机遥控共用的本地接收服务（token 鉴权）
+├─ src/tunnel.py        公网隧道：cloudflared quick tunnel + Serveo(ssh) 自动回退
+├─ extension/           MV3 浏览器扩展（百度 / 夸克 / 阿里云盘 / 115 直链与 Cookie 提取）
 ├─ tools/baidu_probe.py 百度网盘直链诊断脚本（账号 / 列目录 / dlink 实测 / 兜底测速）
 ├─ tests/server.py      带 Range + 单连接限速的测试服务器
 ├─ tests/bench.py       1/4/8/16/32 连接测速对比
@@ -153,6 +157,10 @@ TurboFetch/
 ├─ tests/bt_seed_server.py      端到端 BT 测试的本地做种服务
 ├─ tests/header_gate_test.py    只认 Cookie+Referer 的防盗链闸门测试
 ├─ tests/header_bd_ua_test.py  百度 UA / Referer / 同名头规则测试
+├─ tests/ext_server_test.py     扩展本地服务鉴权 / 入队回调 / 端口顺延自测
+├─ tests/gui_ext_smoke.py       扩展推送桥接入队与持久化冒烟
+├─ tests/remote_api_test.py     /tasks /action 遥控接口联调
+├─ tests/tunnel_e2e.py          公网隧道端到端（起服务→隧道→公网请求 /health /tasks）
 ├─ icon.py              生成 app.ico（仅打包时需要 PIL）
 ├─ app.ico              程序图标（由 icon.py 生成）
 ├─ README.md
@@ -192,6 +200,45 @@ TurboFetch.exe "magnet:?xt=urn:btih:..."
 ```
 
 启动后链接会预填进输入框。
+
+## 浏览器扩展：网盘直链提取
+
+`extension/` 是一个 Chrome / Edge 的 MV3 扩展，注入网盘网页后拦截下载请求，把**直链 + 登录 Cookie / Referer** 自动推送到本机下载器入队，免去手动 Copy as cURL。当前内置百度网盘、夸克网盘、阿里云盘、115 四条规则（`extension/rules.js`，可自行追加）。
+
+**配对步骤**
+
+1. 启动 TurboFetch，点界面上的「扩展」按钮，复制里面的服务地址（`http://127.0.0.1:47810`）和配对 token；
+2. 浏览器打开 `chrome://extensions`（Edge 为 `edge://extensions`），开启右上角「开发者模式」；
+3. 点「加载已解压的扩展程序」，选择源码目录下的 `extension/` 文件夹；
+4. 点扩展图标，填入服务地址和 token，保存，「测试连接」显示在线即可；
+5. 登录网盘网页，在页面上点下载，抓到的直链会自动进下载器队列；页面右下角也有「推送到 TurboFetch」按钮可手动兜底。
+
+**机制与边界**
+
+- 下载器在 `127.0.0.1` 起一个本地服务，token 首次启动随机生成并存在 `config.json`，只认本机回环地址，不对外暴露；
+- 扩展通过 `cookies` 权限补全 HttpOnly 的登录 Cookie，连同 Referer 一起随直链推送；每条任务带自己专属的请求头，不污染全局请求头；
+- 网盘直链带签名时效（`sign` / `expires`，通常几分钟），抓到后请尽快下载；过期需回到页面重新点一次下载；
+- 扩展只提取浏览器当前登录态下能拿到的直链，不绕过登录、不破解付费/会员限速。
+
+## 手机遥控 / 公网隧道
+
+电脑端「扩展」面板里勾「开启公网隧道」，通道选「自动优选」：
+
+- **Cloudflare quick tunnel**（`cloudflared.exe`，随安装包放在程序目录）：域名 `https://xxx.trycloudflare.com`，速度最好；部分网络连不上 `api.trycloudflare.com`（被墙或被限流）时 25 秒内自动放弃。
+- **Serveo**（系统自带 `ssh.exe`）：域名 `https://xxx.serveousercontent.com`，国内一般能通。
+
+两条都是免注册的临时域名，重启程序会重新分配；token 仍是唯一凭据，地址泄露也进不来。
+安卓遥控 App（`TurboFetch-Remote`）设置页填整段地址即可，支持 `http://IP:端口` 和 `https://域名` 两种形式。
+
+### 设备列表（配对一次，以后点一下就重连）
+
+电脑端勾「允许局域网访问」后会广播 UDP 47812 信标（设备名 / 端口 / 局域网 IPv4 / 全局 IPv6 / 公网 IPv4 / 设备 ID），App 的「设备」页可以：
+
+- 扫描局域网自动发现电脑，第一次填 token 即保存；
+- 记住每台电脑的所有候选地址，连接时按「局域网 → 公网 IPv6/IPv4 → 隧道 https」顺序自动挑一个能通的；
+- 打开 App 自动连回上次那台，长按删除配对记录。
+
+设备 ID 是 token 的 sha256 前 10 位，只用于识别同一台机器，不能用于认证；token 永远不广播，也不随信标外泄。
 
 ## 免责声明
 

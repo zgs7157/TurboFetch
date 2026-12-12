@@ -1,7 +1,7 @@
 ; TurboFetch 安装包脚本（Inno Setup 6）
 #define MyAppName "极速下载器"
 #define MyAppNameEn "TurboFetch"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.4.0"
 #define MyAppPublisher "zgs7157"
 #define MyAppExe "TurboFetch.exe"
 
@@ -30,6 +30,7 @@ Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Files]
 Source: "assets\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "assets\cloudflared.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "assets\app.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "assets\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "assets\使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion

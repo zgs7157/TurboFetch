@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import queue
+import secrets
+import shutil
 import sys
 import threading
 import time
@@ -14,6 +16,9 @@ from tkinter import filedialog, font, messagebox, ttk
 
 from engine import (Downloader, classify_link, fmt_eta, fmt_size, fmt_speed,
                     parse_curl, parse_header_lines)
+from ext_server import ExtServer, DEFAULT_PORT
+from tunnel import Tunnel, find_cloudflared, find_ssh
+from beacon import Beacon, device_id
 
 try:
     from bt import BtDownloader
@@ -46,10 +51,72 @@ FG = "#e6edf3"
 DIM = "#8b949e"
 WARN = "#d29922"
 ERR = "#f85149"
-CFG_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
-                        "TurboFetch", "config.json")
-TASKS_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
-                          "TurboFetch", "tasks.json")
+def _pick_data_dir() -> str:
+    """挑一个放 config.json / tasks.json 的目录。
+
+    优先级：
+      1. 环境变量 TURBOFETCH_HOME（显式指定，方便调试或多开）
+      2. 程序所在目录下的 data 子目录（安装/便携版据此把配置留在程序所在盘，
+         例如装到 D 盘时配置也在 D 盘，不占 C 盘）
+      3. %APPDATA%\\TurboFetch（程序目录不可写时的兜底，如装在 Program Files）
+    """
+    env = (os.environ.get("TURBOFETCH_HOME") or "").strip()
+    if env:
+        try:
+            os.makedirs(env, exist_ok=True)
+            return env
+        except OSError:
+            pass
+
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cand = os.path.join(base, "data")
+    try:
+        os.makedirs(cand, exist_ok=True)
+        probe = os.path.join(cand, ".write_probe")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("1")
+        os.remove(probe)
+        return cand
+    except OSError:
+        pass
+
+    fallback = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
+                            "TurboFetch")
+    try:
+        os.makedirs(fallback, exist_ok=True)
+    except OSError:
+        pass
+    return fallback
+
+
+DATA_DIR = _pick_data_dir()
+
+
+def _migrate_legacy_config(target: str) -> None:
+    """老版本把配置放在 %APPDATA%\\TurboFetch，新版放在程序目录 data。
+
+    首次以新版启动且目标目录还没有配置文件时，把老配置搬过来，
+    保证升级后下载目录、连接数、扩展 token 不丢。
+    """
+    legacy = os.path.join(os.environ.get("APPDATA", ""), "TurboFetch")
+    if not legacy or os.path.abspath(legacy) == os.path.abspath(target):
+        return
+    for name in ("config.json", "tasks.json"):
+        src = os.path.join(legacy, name)
+        dst = os.path.join(target, name)
+        if os.path.isfile(src) and not os.path.exists(dst):
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                pass
+
+
+_migrate_legacy_config(DATA_DIR)
+CFG_PATH = os.path.join(DATA_DIR, "config.json")
+TASKS_PATH = os.path.join(DATA_DIR, "tasks.json")
 # 这些状态视为“未完成”，需要落盘并在下次启动时恢复
 ACTIVE_STATES = ("排队中", "下载中", "已暂停")
 
@@ -66,6 +133,9 @@ class Task:
         self.speed = 0.0
         self.name = ""
         self.error = ""
+        # 该任务专属请求头（Cookie / Referer / UA），来自浏览器扩展推送；
+        # 为空时回退到全局 extra_headers
+        self.headers: dict = {}
 
 
 class App:
@@ -86,9 +156,26 @@ class App:
         self.extra_headers: dict = cfg.get("headers") or {}
         self._last_task_save = 0.0
 
+        # 浏览器扩展本地配对：token 首次启动生成并落盘，端口默认固定、占用则顺延
+        self.ext_token = cfg.get("ext_token") or secrets.token_hex(16)
+        self.ext_port = int(cfg.get("ext_port") or DEFAULT_PORT)
+        # 是否允许局域网访问（手机遥控端需要）；默认只监听回环
+        self.ext_lan = bool(cfg.get("ext_lan"))
+        # 公网隧道：任意网络都能连，含云手机
+        # 通道：auto = Cloudflare 优先、Serveo 回退；也可手工指定其中一条
+        self.ext_tunnel = bool(cfg.get("ext_tunnel"))
+        self.ext_tunnel_provider = str(cfg.get("ext_tunnel_provider") or "auto")
+        self.tunnel_url = str(cfg.get("ext_tunnel_url") or "")
+        self.tunnel: Tunnel | None = None
+        self.beacon: Beacon | None = None
+        self.ext_server: ExtServer | None = None
+        self.ext_push_count = 0
+        self._ext_calls: list = []
+
         self._restore_tasks()
         self._build_ui()
         self._init_tray()
+        self._start_ext_server()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._refresh_tree()
         self._poll()
@@ -110,10 +197,272 @@ class App:
             os.makedirs(os.path.dirname(CFG_PATH), exist_ok=True)
             with open(CFG_PATH, "w", encoding="utf-8") as f:
                 json.dump({"dir": self.dir_var.get(), "conn": self.conn_var.get(),
-                           "headers": self.extra_headers},
+                           "headers": self.extra_headers,
+                           "ext_token": self.ext_token, "ext_port": self.ext_port,
+                           "ext_lan": bool(self.ext_lan),
+                           "ext_tunnel": bool(self.ext_tunnel),
+                           "ext_tunnel_provider": self.ext_tunnel_provider,
+                           "ext_tunnel_url": self.tunnel_url},
                           f, ensure_ascii=False)
         except Exception:
             pass
+
+    # ---------------- 浏览器扩展本地接收服务 ----------------
+    def _start_ext_server(self):
+        try:
+            self.ext_server = ExtServer(
+                self.ext_token, self._on_ext_push,
+                port=self.ext_port,
+                host="0.0.0.0" if self.ext_lan else "127.0.0.1",
+                get_tasks=self._ext_get_tasks,
+                on_action=self._ext_action)
+            self.ext_port = self.ext_server.start()
+            self._save_cfg()
+            if self.ext_lan:
+                self._log(f"接收服务已启动：0.0.0.0:{self.ext_port}（局域网可访问，手机遥控端可用）")
+            else:
+                self._log(f"接收服务已启动：127.0.0.1:{self.ext_port}（仅本机，浏览器扩展可用）")
+        except Exception as e:
+            self.ext_server = None
+            self._log(f"接收服务启动失败：{e}")
+        if self.ext_server is not None:
+            self._sync_beacon()
+        if self.ext_tunnel and self.ext_server is not None:
+            self._start_tunnel()
+
+    def _sync_beacon(self):
+        """局域网访问开着时才广播：让手机在设备列表里自动看到这台电脑。"""
+        if self.ext_lan and self.ext_server is not None:
+            if self.beacon is None:
+                self.beacon = Beacon(self.ext_port, self.ext_token, lan=True,
+                                     on_log=lambda m: self.q.put(("log", m)))
+                self.beacon.start()
+                self._log(f"设备发现已开启（UDP 47812）：手机 App 的设备列表能直接看到这台电脑"
+                          f"（设备 ID {device_id(self.ext_token)}）")
+        elif self.beacon is not None:
+            self.beacon.stop()
+            self.beacon = None
+
+    # ---------------- 公网隧道 ----------------
+    def _start_tunnel(self):
+        if self.ext_server is None:
+            self._log("接收服务未启动，无法开公网隧道")
+            return
+        if self.tunnel is not None and self.tunnel.running:
+            return
+        self.tunnel = Tunnel(
+            self.ext_port,
+            provider=self.ext_tunnel_provider,
+            on_url=lambda u: self.q.put(("tunnel_url", u)),
+            on_log=lambda m: self.q.put(("log", m)),
+            on_exit=lambda c: self.q.put(("tunnel_exit", c)))
+        self.tunnel.start()
+
+    def _stop_tunnel(self):
+        self._stop_tunnel_silent()
+        self._save_cfg()
+
+    def _stop_tunnel_silent(self):
+        if self.tunnel is not None:
+            self.tunnel.stop()
+            self.tunnel = None
+        self.tunnel_url = ""
+
+    def _provider_label(self) -> str:
+        return {"auto": "自动", "cloudflare": "Cloudflare", "serveo": "Serveo"}.get(
+            self.ext_tunnel_provider, self.ext_tunnel_provider)
+
+    def _restart_ext_server(self):
+        """切换局域网开关后重启服务。"""
+        if self.ext_server is not None:
+            try:
+                self.ext_server.stop()
+            except Exception:
+                pass
+            self.ext_server = None
+        self._start_ext_server()
+
+    # ---- 服务线程 → 主线程的同步调用桥 ----
+    def _ext_invoke(self, fn, timeout: float = 6.0):
+        """在服务线程里请求主线程执行 fn 并取回结果（tkinter 只能在主线程碰）。"""
+        box = {"done": threading.Event(), "value": None, "error": None}
+        self.q.put(("remote", (fn, box)))
+        if not box["done"].wait(timeout):
+            raise TimeoutError("主线程响应超时")
+        if box["error"] is not None:
+            raise box["error"]
+        return box["value"]
+
+    def _ext_get_tasks(self):
+        return self._ext_invoke(self._tasks_snapshot)
+
+    def _ext_action(self, idx: int, act: str):
+        res = self._ext_invoke(lambda: self._apply_action(idx, act))
+        return res or {"ok": False, "error": "无返回"}
+
+    # ---- 以下两个方法只在主线程执行 ----
+    @staticmethod
+    def _fmt_speed(v: float) -> str:
+        try:
+            return fmt_speed(v or 0)
+        except Exception:
+            return "0 B/s"
+
+    def _tasks_snapshot(self) -> list:
+        out = []
+        for i, t in enumerate(self.tasks, 1):
+            out.append({
+                "index": i,
+                "name": t.name or self._display_name(t),
+                "url": t.url,
+                "kind": t.kind,
+                "status": t.status,
+                "done": int(t.done or 0),
+                "total": int(t.total or 0),
+                "speed": float(t.speed or 0),
+                "speed_text": self._fmt_speed(t.speed),
+                "dir": t.dir or "",
+                "error": t.error or "",
+                "active": t is self.current,
+            })
+        return out
+
+    def _apply_action(self, idx: int, act: str) -> dict:
+        if idx < 1 or idx > len(self.tasks):
+            return {"ok": False, "error": f"任务序号越界：{idx}"}
+        t = self.tasks[idx - 1]
+
+        if act == "remove":
+            if t is self.current:
+                return {"ok": False, "error": "正在下载的任务不能删除，请先取消"}
+            self.tasks.remove(t)
+            self._refresh_tree()
+            self._save_tasks()
+            self._log(f"手机端已删除任务：{t.name or t.url[:50]}")
+            return {"ok": True}
+
+        if act == "pause":
+            if t is self.current and t.down and t.down.status in ("running", "probing"):
+                t.down.pause()
+                self._log("手机端请求暂停，等待当前数据块落地…")
+                self._refresh_tree()
+                return {"ok": True}
+            if t.status == "排队中":
+                t.status = "已暂停"
+                self._refresh_tree()
+                self._save_tasks()
+                return {"ok": True}
+            return {"ok": False, "error": f"当前状态无法暂停：{t.status}"}
+
+        if act == "resume":
+            if t.status in ("已暂停", "失败") or t.status.startswith("失败"):
+                if t.down is not None:
+                    t.down.status = "idle"
+                t.status = "排队中"
+                t.error = ""
+                self._refresh_tree()
+                self._save_tasks()
+                self._kick_queue()
+                self._log("手机端请求继续下载（沿用断点）")
+                return {"ok": True}
+            return {"ok": False, "error": f"当前状态无需继续：{t.status}"}
+
+        if act == "cancel":
+            if t is self.current and t.down:
+                t.down.cancel()
+                self._log("手机端请求取消，正在清理…")
+            elif t.status in ("排队中", "已暂停"):
+                t.status = "已取消"
+            self._refresh_tree()
+            self._save_tasks()
+            return {"ok": True}
+
+        return {"ok": False, "error": f"未知动作：{act}"}
+
+    def _ext_addr_text(self) -> str:
+        return f"http://127.0.0.1:{self.ext_port}"
+
+    def _phone_addr_text(self) -> str:
+        if self.tunnel_url:
+            return self.tunnel_url
+        if not self.ext_lan:
+            return f"http://{self._lan_ip()}:{self.ext_port}（需先开启局域网访问）"
+        return f"http://{self._lan_ip()}:{self.ext_port}"
+
+    def _public_addr_text(self) -> str:
+        if self.tunnel is not None and self.tunnel.running:
+            chan = self.tunnel.channel_text
+            if self.tunnel_url:
+                return f"{self.tunnel_url}" + (f"（{chan}）" if chan else "")
+            return "隧道已启动，正在申请域名…"
+        if self.tunnel_url:
+            return f"{self.tunnel_url}（已失效，需重新开始隧道）"
+        return "未开启（开启后任意网络可连，含云手机）"
+
+    def _lan_ip(self) -> str:
+        """取本机局域网 IPv4（不产生真实流量）。"""
+        import socket
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.4)
+            s.connect(("223.5.5.5", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except Exception:
+            return "127.0.0.1"
+
+    def _on_ext_push(self, payload: dict):
+        """服务线程回调：只投递事件，真正入队在主线程 _poll 里完成。"""
+        try:
+            self.q.put(("push", payload))
+        except Exception:
+            pass
+
+    def _enqueue_external(self, payload: dict):
+        """把扩展抓到的直链 + 请求头接入队列（主线程执行）。"""
+        url = (payload.get("url") or "").strip()
+        if not url:
+            self._log("扩展推送：缺少 url，已忽略")
+            return
+        headers = payload.get("headers") or {}
+        if not isinstance(headers, dict):
+            headers = {}
+        filename = (payload.get("filename") or "").strip()
+        source = (payload.get("source") or "").strip()
+
+        kind, val = classify_link(url)
+        if kind == "bad":
+            self._log(f"扩展推送的链接无法识别：{val}")
+            return
+        if kind == "client":
+            self._log("扩展推送的是客户端协议链接，未作为直链下载")
+            return
+        # 扩展通道进来的 http(s) 一律按直链放行（网盘 CDN 直链可能被归类成分享页）
+        if val.lower().startswith(("http://", "https://")):
+            kind = "http"
+
+        if any(t.url == val and t.status in ("排队中", "下载中", "已暂停")
+               for t in self.tasks):
+            self._log("扩展推送：相同链接已在队列，跳过重复项")
+            return
+
+        d = self.dir_var.get().strip()
+        if not os.path.isdir(d):
+            d = self._default_dir()
+        t = Task(val, kind, d)
+        t.headers = {str(k): str(v) for k, v in headers.items() if v not in (None, "")}
+        if filename:
+            t.name = filename
+        self.tasks.append(t)
+        self.ext_push_count += 1
+        tag = f"（来自 {source}）" if source else ""
+        self._log(f"扩展推送入队：{t.name or val[:60]}{tag}")
+        self._refresh_tree()
+        self._save_tasks()
+        self._kick_queue()
+        self.statusbar.configure(
+            text=f"队列共 {len(self.tasks)} 个任务 · 扩展已推送 {self.ext_push_count} 次")
 
     # ---------------- 任务队列持久化（断电重启恢复） ----------------
     @staticmethod
@@ -126,7 +475,8 @@ class App:
             os.makedirs(os.path.dirname(TASKS_PATH), exist_ok=True)
             data = {"tasks": [
                 {"url": t.url, "kind": t.kind, "dir": t.dir, "status": t.status,
-                 "done": t.done, "total": t.total, "name": t.name, "error": t.error}
+                 "done": t.done, "total": t.total, "name": t.name, "error": t.error,
+                 "headers": t.headers}
                 for t in self.tasks if self._is_open(t)
             ]}
             tmp = TASKS_PATH + ".tmp"
@@ -156,6 +506,7 @@ class App:
             t.total = int(item.get("total") or 0)
             t.name = item.get("name") or ""
             t.error = item.get("error") or ""
+            t.headers = item.get("headers") or {}
             st = item.get("status") or "排队中"
             if st == "下载中":
                 st = "已暂停"
@@ -183,6 +534,20 @@ class App:
         self._exiting = True
         self._save_cfg()
         self._save_tasks()
+        try:
+            if self.tunnel is not None:
+                self.tunnel.stop()
+                self.tunnel = None
+            if self.beacon is not None:
+                self.beacon.stop()
+                self.beacon = None
+        except Exception:
+            pass
+        try:
+            if self.ext_server is not None:
+                self.ext_server.stop()
+        except Exception:
+            pass
         try:
             if self.current and self.current.down:
                 self.current.down.pause()
@@ -361,6 +726,8 @@ class App:
         self.btn_headers = self._button(row3, "请求头", self.edit_headers, PANEL, FG, w=10)
         self.btn_headers.pack(side="left", padx=8)
         self._sync_header_btn()
+        self.btn_ext = self._button(row3, "扩展", self.edit_extension, PANEL, FG, w=10)
+        self.btn_ext.pack(side="left", padx=8)
         self.btn_open = self._button(row3, "打开文件夹", self.open_dir, PANEL, FG, w=11)
         self.btn_open.pack(side="right")
         self.btn_clear = self._button(row3, "清空列表", self.clear, PANEL, FG, w=10)
@@ -471,6 +838,191 @@ class App:
         return 0 if v.startswith("自动") else int(v)
 
     # ---------------- 自定义请求头 ----------------
+    # ---------------- 浏览器扩展配对面板 ----------------
+    def edit_extension(self):
+        top = tk.Toplevel(self.root)
+        top.title("浏览器扩展配对")
+        top.configure(bg=BG)
+        top.geometry("760x600")
+        top.transient(self.root)
+
+        addr_var = tk.StringVar(value=self._ext_addr_text())
+        phone_var = tk.StringVar(value=self._phone_addr_text())
+        public_var = tk.StringVar(value=self._public_addr_text())
+        running = self.ext_server is not None
+
+        tk.Label(top, text="浏览器扩展配对 / 手机遥控", bg=BG, fg=FG,
+                 font=("Microsoft YaHei UI", 11, "bold"), anchor="w").pack(
+            fill="x", padx=18, pady=(16, 2))
+        tk.Label(top,
+                 text="扩展在网盘页面拦截下载请求，把直链和 Cookie / Referer 自动推送到这里入队；"
+                      "手机遥控端连同一个服务，可以看进度、加链接、暂停继续。",
+                 bg=BG, fg=DIM, font=("Microsoft YaHei UI", 9), anchor="w",
+                 justify="left", wraplength=710).pack(fill="x", padx=18, pady=(0, 10))
+
+        info = tk.Label(top, text="", bg=BG, fg=DIM, font=("Microsoft YaHei UI", 9), anchor="w")
+        info.pack(fill="x", padx=18)
+
+        def copy(text, label):
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(text)
+                info.configure(text=f"已复制{label}", fg=ACCENT)
+            except tk.TclError:
+                info.configure(text="复制失败，请手动选择复制", fg=WARN)
+
+        def row(label, value, btn_label, copy_label):
+            box = tk.Frame(top, bg=BG)
+            box.pack(fill="x", padx=18, pady=6)
+            tk.Label(box, text=label, bg=BG, fg=DIM, width=10, anchor="w",
+                     font=("Microsoft YaHei UI", 10)).pack(side="left")
+            ent = tk.Entry(box, bg="#0a0e14", fg=FG, relief="flat",
+                           insertbackground=FG, font=("Consolas", 10))
+            ent.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=5)
+            is_var = isinstance(value, tk.StringVar)
+            if is_var:
+                ent.configure(textvariable=value, state="readonly")
+            else:
+                ent.insert(0, value)
+                ent.configure(state="readonly")
+            tk.Button(box, text=btn_label,
+                      command=lambda: copy(value.get() if is_var else value, copy_label),
+                      bg=PANEL, fg=FG, relief="flat", activebackground="#1c2430",
+                      activeforeground=FG, cursor="hand2", padx=10, pady=4,
+                      borderwidth=0, font=("Microsoft YaHei UI", 9)).pack(side="right")
+
+        row("服务地址", addr_var, "复制地址", "服务地址")
+        row("配对 token", self.ext_token, "复制 token", "token")
+        row("手机连接地址", phone_var, "复制手机地址", "手机地址")
+        row("公网地址", public_var, "复制公网地址", "公网地址")
+        row("设备 ID", device_id(self.ext_token), "复制设备 ID", "设备 ID")
+
+        lan_box = tk.Frame(top, bg=BG)
+        lan_box.pack(fill="x", padx=18, pady=(2, 4))
+        lan_var = tk.BooleanVar(value=bool(self.ext_lan))
+
+        def on_toggle_lan():
+            self.ext_lan = bool(lan_var.get())
+            self._save_cfg()
+            self._restart_ext_server()
+            addr_var.set(self._ext_addr_text())
+            phone_var.set(self._phone_addr_text())
+            info.configure(
+                text=("已开启局域网访问，手机连同一 Wi-Fi 后用上面的手机地址" if self.ext_lan
+                      else "已关闭局域网访问，服务只监听本机"),
+                fg=ACCENT if self.ext_lan else DIM)
+
+        tk.Checkbutton(lan_box, text="允许局域网访问（手机遥控端需要，需同一 Wi-Fi）",
+                       variable=lan_var, command=on_toggle_lan, bg=BG, fg=FG,
+                       selectcolor="#0a0e14", activebackground=BG, activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9), anchor="w").pack(side="left")
+        tk.Label(lan_box, text="  ⚠ 开启后局域网内设备凭 token 可操作下载队列",
+                 bg=BG, fg=WARN, font=("Microsoft YaHei UI", 8)).pack(side="left")
+
+        tun_box = tk.Frame(top, bg=BG)
+        tun_box.pack(fill="x", padx=18, pady=(2, 2))
+        tun_var = tk.BooleanVar(value=bool(self.ext_tunnel))
+
+        def on_toggle_tunnel():
+            self.ext_tunnel = bool(tun_var.get())
+            self._save_cfg()
+            if self.ext_tunnel:
+                self._start_tunnel()
+                public_var.set(self._public_addr_text())
+                info.configure(text="已开启公网隧道，几秒后拿到 https 地址即可复制给手机（任意网络可连）",
+                               fg=ACCENT)
+            else:
+                self._stop_tunnel()
+                public_var.set(self._public_addr_text())
+                phone_var.set(self._phone_addr_text())
+                info.configure(text="已关闭公网隧道，公网地址失效", fg=DIM)
+
+        tk.Checkbutton(tun_box, text="开启公网隧道（云手机 / 外网都能连）",
+                       variable=tun_var, command=on_toggle_tunnel, bg=BG, fg=FG,
+                       selectcolor="#0a0e14", activebackground=BG, activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9), anchor="w").pack(side="left")
+
+        prov_box = tk.Frame(top, bg=BG)
+        prov_box.pack(fill="x", padx=18, pady=(0, 6))
+        prov_var = tk.StringVar(value=self.ext_tunnel_provider)
+        have_cf = find_cloudflared() is not None
+        have_ssh = find_ssh() is not None
+
+        def on_prov():
+            self.ext_tunnel_provider = prov_var.get()
+            self._save_cfg()
+            if self.ext_tunnel:
+                self._stop_tunnel_silent()
+                self._start_tunnel()
+                public_var.set(self._public_addr_text())
+                info.configure(text=f"已切换通道：{self._provider_label()}", fg=ACCENT)
+
+        tk.Label(prov_box, text="通道", bg=BG, fg=DIM, width=10, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        for val, text, ok in (("auto", "自动优选", have_cf or have_ssh),
+                             ("cloudflare", "Cloudflare", have_cf),
+                             ("serveo", "Serveo", have_ssh)):
+            rb = tk.Radiobutton(prov_box, text=text, value=val, variable=prov_var,
+                                command=on_prov, bg=BG, fg=FG if ok else DIM,
+                                selectcolor="#0a0e14", activebackground=BG,
+                                activeforeground=FG, font=("Microsoft YaHei UI", 9),
+                                anchor="w")
+            rb.pack(side="left", padx=(0, 10))
+            if not ok:
+                rb.configure(state="disabled")
+
+        tk.Label(top, text="手机 App「设备列表」里点「扫描局域网」会自动发现这台电脑，"
+                          "同一台电脑只填一次 token，以后直接点设备就连（有公网 IPv4/IPv6 时同样适用）",
+                 bg=BG, fg=ACCENT, font=("Microsoft YaHei UI", 8), anchor="w",
+                 justify="left", wraplength=710).pack(fill="x", padx=18, pady=(2, 0))
+        tk.Label(top, text="自动优选 = Cloudflare 优先，网络连不上 Cloudflare 时自动换 Serveo（用系统自带 ssh）；"
+                          "两条都是 https 临时域名，重启会变；token 仍是唯一凭据",
+                 bg=BG, fg=DIM, font=("Microsoft YaHei UI", 8), anchor="w",
+                 justify="left", wraplength=710).pack(fill="x", padx=18, pady=(0, 2))
+        tk.Label(top, text="临时域名，重启程序会变；token 仍是唯一凭据，地址泄露也进不来",
+                 bg=BG, fg=WARN, font=("Microsoft YaHei UI", 8), anchor="w").pack(
+            fill="x", padx=18, pady=(0, 4))
+
+        def _tick():
+            # 隧道域名是异步拿到的，面板开着时每秒同步一次显示
+            try:
+                if not top.winfo_exists():
+                    return
+                public_var.set(self._public_addr_text())
+                phone_var.set(self._phone_addr_text())
+                if self.tunnel_url and tun_var.get():
+                    info.configure(text=f"公网地址已就绪：{self.tunnel_url}", fg=ACCENT)
+                top.after(1000, _tick)
+            except tk.TclError:
+                pass
+
+        top.after(1000, _tick)
+
+        status = "运行中" if self.ext_server is not None else "未启动"
+        sc = ACCENT if self.ext_server is not None else ERR
+        tk.Label(top, text=f"接收服务：{status}    本次已推送 {self.ext_push_count} 次",
+                 bg=BG, fg=sc, font=("Microsoft YaHei UI", 10, "bold"),
+                 anchor="w").pack(fill="x", padx=18, pady=(6, 10))
+
+        steps = (
+            "浏览器扩展（Chrome / Edge）：\n"
+            "1. 打开扩展管理页（chrome://extensions 或 edge://extensions），打开右上角「开发者模式」；\n"
+            "2. 点「加载已解压的扩展程序」，选择源码目录下的 extension 文件夹；\n"
+            "3. 点扩展图标，把上面的服务地址（127.0.0.1 那条）和 token 填进去并保存；\n"
+            "4. 登录网盘网页，在页面上点下载，抓到的直链会自动进到本工具队列。\n\n"
+            "手机遥控端：填「手机连接地址」和同一个 token 即可（手机与电脑同一 Wi-Fi）。\n"
+            "云手机 / 外网：勾选「开启公网隧道」，通道选「自动优选」，几秒后出现 https 地址\n"
+            "（Cloudflare 的 xxx.trycloudflare.com 或 Serveo 的 xxx.serveousercontent.com），\n"
+            "把整条地址复制进 App，token 不变。临时域名，重启程序后会重新分配。\n"
+            "手机 App 也支持自动发现：设备列表里点「扫描局域网」，同一网络下会列出这台电脑，\n"
+            "第一次填 token 后即保存，以后点一下就重连；电脑有公网 IPv4/IPv6 时会自动改用公网地址。\n\n"
+            "说明：token 只存在本机配置里；不开局域网时服务只监听 127.0.0.1，不对外暴露；\n"
+            "网盘直链带签名时效，抓到后请尽快下载，过期需在页面重新点一次。"
+        )
+        tk.Label(top, text=steps, bg="#0a0e14", fg=DIM, justify="left", wraplength=710,
+                 font=("Microsoft YaHei UI", 9), anchor="w", padx=12, pady=10).pack(
+            fill="both", expand=True, padx=18, pady=(0, 16))
+
     def _sync_header_btn(self):
         n = len(self.extra_headers)
         if n:
@@ -791,7 +1343,7 @@ class App:
                         nxt.url, nxt.dir or self.dir_var.get(), connections=self._conns(),
                         sink=lambda lvl, txt: self.q.put(("log", txt)))
                 else:
-                    hdrs = self._headers()
+                    hdrs = nxt.headers or self._headers()
                     if hdrs:
                         self.q.put(("log", "本次任务请求头：" + "、".join(hdrs)))
                     else:
@@ -842,6 +1394,25 @@ class App:
                 elif kind == "task":
                     self._refresh_tree()
                     self._save_tasks()
+                elif kind == "push":
+                    self._enqueue_external(payload)
+                elif kind == "tunnel_url":
+                    self.tunnel_url = str(payload or "")
+                    self._save_cfg()
+                    chan = self.tunnel.channel_text if self.tunnel is not None else ""
+                    self._log(f"公网地址已就绪（{chan or self._provider_label()}）：{self.tunnel_url}"
+                              "（手机/云手机用它连，token 不变）")
+                elif kind == "tunnel_exit":
+                    if self.ext_tunnel and not self._exiting:
+                        self._log(f"公网隧道已退出（code={payload}），可在「扩展」面板重新开启")
+                elif kind == "remote":
+                    fn, box = payload
+                    try:
+                        box["value"] = fn()
+                    except Exception as e:
+                        box["error"] = e
+                    finally:
+                        box["done"].set()
                 elif kind == "idle":
                     if self.current is None:
                         self.bar.configure(value=0)

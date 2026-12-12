@@ -1,0 +1,81 @@
+{
+  "manifest_version": 3,
+  "name": "TurboFetch 网盘助手",
+  "version": "1.4.0",
+  "description": "在网盘页面提取下载直链与 Cookie，自动推送到本机 TurboFetch 下载器入队。",
+  "permissions": [
+    "cookies",
+    "storage",
+    "activeTab",
+    "scripting",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "*://*.pan.baidu.com/*",
+    "*://*.yun.baidu.com/*",
+    "*://*.eyun.baidu.com/*",
+    "*://*.pcs.baidu.com/*",
+    "*://*.d.pcs.baidu.com/*",
+    "*://*.bcebos.com/*",
+    "*://*.quark.cn/*",
+    "*://*.quark.com/*",
+    "*://*.uc.cn/*",
+    "*://*.alipan.com/*",
+    "*://*.aliyundrive.com/*",
+    "*://*.aliyuncs.com/*",
+    "*://*.115.com/*",
+    "*://*.115cdn.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.pan.baidu.com/*",
+        "*://*.yun.baidu.com/*",
+        "*://*.eyun.baidu.com/*",
+        "*://*.quark.cn/*",
+        "*://*.quark.com/*",
+        "*://*.alipan.com/*",
+        "*://*.aliyundrive.com/*",
+        "*://*.115.com/*"
+      ],
+      "js": ["rules.js", "content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "*://*.pan.baidu.com/*",
+        "*://*.yun.baidu.com/*",
+        "*://*.eyun.baidu.com/*",
+        "*://*.quark.cn/*",
+        "*://*.quark.com/*",
+        "*://*.alipan.com/*",
+        "*://*.aliyundrive.com/*",
+        "*://*.115.com/*"
+      ],
+      "js": ["rules.js", "hook.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "TurboFetch 网盘助手",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

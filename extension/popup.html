@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>TurboFetch 网盘助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <h1>TurboFetch 网盘助手</h1>
+  <p class="sub">把网盘页面抓到的直链自动推送到本机下载器</p>
+
+  <label>服务地址</label>
+  <input id="baseUrl" type="text" placeholder="http://127.0.0.1:47810" spellcheck="false">
+
+  <label>配对 token</label>
+  <input id="token" type="text" placeholder="在下载器「扩展」面板复制" spellcheck="false">
+
+  <div class="row">
+    <button id="save" class="primary">保存</button>
+    <button id="test">测试连接</button>
+  </div>
+  <div id="status" class="status">未连接</div>
+
+  <h2>最近推送</h2>
+  <ul id="logs" class="logs"><li class="empty">暂无记录</li></ul>
+
+  <p class="hint">在网盘网页点下载，抓到的直链会自动入队；直链带签名时效，过期需重新点一次。</p>
+  <script src="popup.js"></script>
+</body>
+</html>

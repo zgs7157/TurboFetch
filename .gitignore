@@ -17,6 +17,8 @@ config.json
 curl.txt
 *.part
 *.part.json
+# 程序运行期数据目录（config.json / tasks.json 所在）
+data/
 
 # 系统与编辑器
 Thumbs.db
@@ -31,3 +33,7 @@ release/
 
 # Wrangler 本地缓存
 .wrangler/
+
+# 隧道二进制（体积大，随安装包 / Release 分发）
+cloudflared.exe
+
