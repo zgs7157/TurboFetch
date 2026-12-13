@@ -1,14 +1,18 @@
 """公网隧道：给手机 / 云手机一个能从任意网络访问的 https 地址。
 
-两条通道，都不需要注册账号：
+三条路径，都不需要注册账号：
 
 1. Cloudflare quick tunnel（cloudflared.exe）
    → https://xxx.trycloudflare.com
-   速度最好，但部分网络（例如国内部分宽带/机房）连不上 api.trycloudflare.com，
-   连不上时自动回退到下面这条。
-2. Serveo（系统自带 ssh.exe，Windows 10/11 默认就有）
+   速度最好，但部分网络（国内部分宽带/机房）连不上 api.trycloudflare.com。
+   cloudflared 自己不吃 HTTP 代理，所以只走直连；直连探测不通就直接跳过。
+2. Serveo 直连（系统自带 ssh.exe，Windows 10/11 默认就有）
    → https://xxx.serveousercontent.com
-   国内基本可达；免费隧道由服务端随机分配域名，断开就失效。
+   先试 22 端口，22 被封就换 443。
+3. Serveo 经本地代理
+   直连 serveo 22/443 都超时时，自动扫本机常见代理端口
+   （Steam++/Watt Toolkit 26561、Clash 7890/7897、v2rayN 10808/10809 …），
+   用进程内 TCP 中转把 ssh 塞进代理，再连 serveo。整条链路不需要外部 nc。
 
 两者都是临时域名，程序重启后地址会变，所以界面要给一键复制。
 token 仍然是唯一鉴权手段，公网地址泄露也进不去。
@@ -23,9 +27,12 @@ import sys
 import threading
 import time
 
+import netproxy
+
 PROVIDER_AUTO = "auto"
 PROVIDER_CF = "cloudflare"
 PROVIDER_SERVEO = "serveo"
+PROVIDER_SERVEO_PROXY = "serveo_proxy"
 
 CF_EXE = "cloudflared.exe" if os.name == "nt" else "cloudflared"
 # 注意排掉 api.trycloudflare.com：cloudflared 的日志里会打印这个 API 域名
@@ -69,7 +76,9 @@ class Tunnel:
         self.on_exit = on_exit
         self.url = ""
         self.provider_used = ""
+        self.proxy_label = ""
         self.proc: subprocess.Popen | None = None
+        self._relay: netproxy.LocalRelay | None = None
         self._thread: threading.Thread | None = None
         self._supervisor: threading.Thread | None = None
         self._stopping = False
@@ -82,6 +91,7 @@ class Tunnel:
         self._stopping = False
         self.url = ""
         self.provider_used = ""
+        self.proxy_label = ""
         self._supervisor = threading.Thread(target=self._boot, daemon=True,
                                             name="tf-tunnel-boot")
         self._supervisor.start()
@@ -92,6 +102,7 @@ class Tunnel:
         self.url = ""
         with self._lock:
             self._kill_current()
+        self._stop_relay()
 
     @property
     def running(self) -> bool:
@@ -104,26 +115,110 @@ class Tunnel:
             return "Cloudflare"
         if self.provider_used == PROVIDER_SERVEO:
             return "Serveo"
+        if self.provider_used == PROVIDER_SERVEO_PROXY:
+            return "Serveo（经本地代理）"
         return ""
 
     # ---------------- 内部 ----------------
     def _boot(self):
-        order = [PROVIDER_CF, PROVIDER_SERVEO] if self.provider == PROVIDER_AUTO \
-            else [self.provider]
-        for idx, prov in enumerate(order):
+        if self.provider == PROVIDER_CF:
+            plan = [PROVIDER_CF]
+        elif self.provider == PROVIDER_SERVEO:
+            plan = [PROVIDER_SERVEO]
+        elif self.provider == PROVIDER_SERVEO_PROXY:
+            plan = [PROVIDER_SERVEO_PROXY]
+        else:
+            plan = [PROVIDER_CF, PROVIDER_SERVEO, PROVIDER_SERVEO_PROXY]
+
+        for idx, prov in enumerate(plan):
             if self._stopping:
                 return
-            ok = self._try(prov, fallback=idx < len(order) - 1)
-            if ok or self._stopping:
+            if self._try(prov):
                 return
-            self._log("这条通道不通，换下一条…")
+            if self._stopping:
+                return
+            if idx < len(plan) - 1:
+                self._log("这条通道不通，换下一条…")
 
-    def _try(self, provider: str, fallback: bool) -> bool:
-        args, finder, rex, label = self._cmd_for(provider)
-        if not args:
-            self._log(f"{label} 不可用：没找到 {finder}")
+    def _try(self, provider: str) -> bool:
+        if provider == PROVIDER_CF:
+            return self._try_cloudflare()
+        if provider == PROVIDER_SERVEO:
+            return self._try_serveo_direct()
+        return self._try_serveo_proxy()
+
+    # ---- Cloudflare：只直连 ----
+    def _try_cloudflare(self) -> bool:
+        exe = find_cloudflared()
+        if not exe:
+            self._log(f"Cloudflare 不可用：没找到 {CF_EXE}")
             return False
-        exe = finder
+        if not netproxy.probe("api.trycloudflare.com", 443, timeout=4.0):
+            self._log("直连 api.trycloudflare.com:443 超时；cloudflared 不支持代理，跳过 Cloudflare")
+            return False
+        args = [exe, "tunnel", "--url", f"http://127.0.0.1:{self.port}",
+                "--no-autoupdate", "--loglevel", "info"]
+        return self._run(args, CF_URL_RE, "Cloudflare", PROVIDER_CF, 25)
+
+    # ---- Serveo：直连 ----
+    def _try_serveo_direct(self) -> bool:
+        exe = find_ssh()
+        if not exe:
+            self._log("Serveo 不可用：没找到 ssh.exe")
+            return False
+        port = 0
+        for p in (22, 443):
+            if netproxy.probe("serveo.net", p, timeout=4.0):
+                port = p
+                break
+        if not port:
+            self._log("直连 serveo.net 的 22 / 443 都超时，改走本地代理")
+            return False
+        self._log(f"Serveo 直连端口 {port}")
+        args = self._ssh_args(exe, "serveo.net", port)
+        return self._run(args, SERVEO_URL_RE, "Serveo", PROVIDER_SERVEO, 30)
+
+    # ---- Serveo：经本地代理 ----
+    def _try_serveo_proxy(self) -> bool:
+        exe = find_ssh()
+        if not exe:
+            self._log("Serveo（代理）不可用：没找到 ssh.exe")
+            return False
+        self._log("正在检测本机代理（Steam++ / Clash / v2rayN …）…")
+        proxy = netproxy.detect()
+        if proxy is None:
+            self._log("没检测到可用的本地代理，直连也不通，公网隧道开不起来")
+            return False
+        self.proxy_label = proxy.label
+        self._log(f"检测到本地代理 {proxy.label}，经它连 Serveo")
+        for tport in (22, 443):
+            relay = netproxy.LocalRelay("serveo.net", tport, proxy, on_log=self._log)
+            try:
+                lport = relay.start()
+            except OSError as e:
+                self._log(f"代理中转启动失败：{e}")
+                return False
+            args = self._ssh_args(exe, "127.0.0.1", lport)
+            ok = self._run(args, SERVEO_URL_RE, "Serveo（代理）",
+                           PROVIDER_SERVEO_PROXY, 30)
+            if ok:
+                self._relay = relay
+                return True
+            relay.stop()
+            self._log(f"经代理连 serveo:{tport} 失败，换端口再试")
+        return False
+
+    def _ssh_args(self, exe: str, host: str, port: int) -> list[str]:
+        return [exe, "-F", "none",
+                "-p", str(port),
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=NUL",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "ExitOnForwardFailure=yes",
+                "-R", f"80:127.0.0.1:{self.port}", host]
+
+    def _run(self, args, rex, label: str, provider: str, wait: int) -> bool:
         self._log(f"正在用 {label} 申请公网地址…")
         try:
             with self._lock:
@@ -140,8 +235,7 @@ class Tunnel:
                                         daemon=True, name="tf-tunnel-pump")
         self._thread.start()
 
-        # 等地址：25 秒拿不到就判定不通
-        deadline = time.time() + 25
+        deadline = time.time() + wait
         while time.time() < deadline:
             if self._stopping:
                 return True
@@ -157,26 +251,6 @@ class Tunnel:
         with self._lock:
             self._kill_current()
         return False
-
-    def _cmd_for(self, provider: str):
-        if provider == PROVIDER_CF:
-            exe = find_cloudflared()
-            if not exe:
-                return None, CF_EXE, CF_URL_RE, "Cloudflare"
-            return ([exe, "tunnel", "--url", f"http://127.0.0.1:{self.port}",
-                     "--no-autoupdate", "--loglevel", "info"],
-                    CF_EXE, CF_URL_RE, "Cloudflare")
-        exe = find_ssh()
-        if not exe:
-            return None, "ssh.exe", SERVEO_URL_RE, "Serveo"
-        return ([exe, "-F", "none",
-                 "-o", "StrictHostKeyChecking=no",
-                 "-o", "UserKnownHostsFile=NUL",
-                 "-o", "ServerAliveInterval=15",
-                 "-o", "ServerAliveCountMax=3",
-                 "-o", "ExitOnForwardFailure=yes",
-                 "-R", f"80:127.0.0.1:{self.port}", "serveo.net"],
-                "ssh.exe", SERVEO_URL_RE, "Serveo")
 
     def _pump(self, rex, label: str):
         p = self.proc
@@ -214,6 +288,14 @@ class Tunnel:
                 p.kill()
         except Exception:
             pass
+
+    def _stop_relay(self):
+        relay, self._relay = self._relay, None
+        if relay is not None:
+            try:
+                relay.stop()
+            except Exception:
+                pass
 
     def _log(self, msg: str):
         if self.on_log:

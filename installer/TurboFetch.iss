@@ -1,7 +1,7 @@
 ; TurboFetch 安装包脚本（Inno Setup 6）
 #define MyAppName "极速下载器"
 #define MyAppNameEn "TurboFetch"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.4.1"
 #define MyAppPublisher "zgs7157"
 #define MyAppExe "TurboFetch.exe"
 
@@ -41,3 +41,4 @@ Name: "{group}\卸载 {#MyAppNameEn}"; Filename: "{uninstallexe}"
 
 [Run]
 Filename: "{app}\{#MyAppExe}"; Description: "安装完成后立即运行 {#MyAppNameEn}"; Flags: nowait postinstall skipifsilent
+

@@ -19,6 +19,7 @@ from engine import (Downloader, classify_link, fmt_eta, fmt_size, fmt_speed,
 from ext_server import ExtServer, DEFAULT_PORT
 from tunnel import Tunnel, find_cloudflared, find_ssh
 from beacon import Beacon, device_id
+import netproxy
 
 try:
     from bt import BtDownloader
@@ -269,7 +270,8 @@ class App:
         self.tunnel_url = ""
 
     def _provider_label(self) -> str:
-        return {"auto": "自动", "cloudflare": "Cloudflare", "serveo": "Serveo"}.get(
+        return {"auto": "自动", "cloudflare": "Cloudflare", "serveo": "Serveo",
+                "serveo_proxy": "Serveo（经本地代理）"}.get(
             self.ext_tunnel_provider, self.ext_tunnel_provider)
 
     def _restart_ext_server(self):
@@ -897,6 +899,27 @@ class App:
         row("公网地址", public_var, "复制公网地址", "公网地址")
         row("设备 ID", device_id(self.ext_token), "复制设备 ID", "设备 ID")
 
+        proxy_var = tk.StringVar(value="检测中…")
+        self._proxy_var = proxy_var
+        row("本地代理", proxy_var, "复制", "本地代理")
+
+        def _detect_proxy():
+            proxy_var.set("检测中…")
+
+            def work():
+                try:
+                    netproxy.clear_cache()
+                    p = netproxy.detect(use_cache=False)
+                    txt = p.label if p else "未检测到（直连公网）"
+                except Exception as e:  # 探测失败不该拖垮界面
+                    txt = f"检测失败：{e}"
+                self.q.put(("proxy_info", txt))
+
+            threading.Thread(target=work, daemon=True, name="tf-proxy-detect").start()
+
+        # 打开面板先自动探一次，避免用户以为"没有代理选项"
+        _detect_proxy()
+
         lan_box = tk.Frame(top, bg=BG)
         lan_box.pack(fill="x", padx=18, pady=(2, 4))
         lan_var = tk.BooleanVar(value=bool(self.ext_lan))
@@ -961,7 +984,8 @@ class App:
                  font=("Microsoft YaHei UI", 9)).pack(side="left")
         for val, text, ok in (("auto", "自动优选", have_cf or have_ssh),
                              ("cloudflare", "Cloudflare", have_cf),
-                             ("serveo", "Serveo", have_ssh)):
+                             ("serveo", "Serveo", have_ssh),
+                             ("serveo_proxy", "Serveo（代理）", have_ssh)):
             rb = tk.Radiobutton(prov_box, text=text, value=val, variable=prov_var,
                                 command=on_prov, bg=BG, fg=FG if ok else DIM,
                                 selectcolor="#0a0e14", activebackground=BG,
@@ -975,7 +999,8 @@ class App:
                           "同一台电脑只填一次 token，以后直接点设备就连（有公网 IPv4/IPv6 时同样适用）",
                  bg=BG, fg=ACCENT, font=("Microsoft YaHei UI", 8), anchor="w",
                  justify="left", wraplength=710).pack(fill="x", padx=18, pady=(2, 0))
-        tk.Label(top, text="自动优选 = Cloudflare 优先，网络连不上 Cloudflare 时自动换 Serveo（用系统自带 ssh）；"
+        tk.Label(top, text="自动优选 = Cloudflare 优先；连不上 Cloudflare / Serveo 直连超时时，"
+                          "自动扫本机代理（Steam++ 26561、Clash 7890、v2rayN 10808 …）并改走代理；"
                           "两条都是 https 临时域名，重启会变；token 仍是唯一凭据",
                  bg=BG, fg=DIM, font=("Microsoft YaHei UI", 8), anchor="w",
                  justify="left", wraplength=710).pack(fill="x", padx=18, pady=(0, 2))
@@ -1405,6 +1430,13 @@ class App:
                 elif kind == "tunnel_exit":
                     if self.ext_tunnel and not self._exiting:
                         self._log(f"公网隧道已退出（code={payload}），可在「扩展」面板重新开启")
+                elif kind == "proxy_info":
+                    var = getattr(self, "_proxy_var", None)
+                    if var is not None:
+                        try:
+                            var.set(str(payload))
+                        except tk.TclError:
+                            pass
                 elif kind == "remote":
                     fn, box = payload
                     try:

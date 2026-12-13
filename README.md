@@ -224,10 +224,12 @@ TurboFetch.exe "magnet:?xt=urn:btih:..."
 
 电脑端「扩展」面板里勾「开启公网隧道」，通道选「自动优选」：
 
-- **Cloudflare quick tunnel**（`cloudflared.exe`，随安装包放在程序目录）：域名 `https://xxx.trycloudflare.com`，速度最好；部分网络连不上 `api.trycloudflare.com`（被墙或被限流）时 25 秒内自动放弃。
-- **Serveo**（系统自带 `ssh.exe`）：域名 `https://xxx.serveousercontent.com`，国内一般能通。
+- **Cloudflare quick tunnel**（`cloudflared.exe`，随安装包放在程序目录）：域名 `https://xxx.trycloudflare.com`，速度最好；开隧道前先探 `api.trycloudflare.com:443`，直连不通就直接跳过（cloudflared 本身不支持 HTTP 代理，硬等只会白等 25 秒）。
+- **Serveo 直连**（系统自带 `ssh.exe`）：域名 `https://xxx.serveousercontent.com`，国内一般能通；先试 22，22 被封就换 443。
+- **Serveo 经本地代理**：直连 Serveo 也超时时，自动扫本机常见代理端口（Steam++/Watt Toolkit `26561`、Clash `7890/7897`、v2rayN `10808/10809`、Surge `6152`、通用 `8080/1080/3128`），还会读 `HTTPS_PROXY` 与 Windows「Internet 选项」里的系统代理。确认能 CONNECT 后，程序在进程内起一个本地 TCP 中转，把 ssh 的字节流塞进代理，所以不需要 `nc` / `corkscrew` 这类外部工具。
+  - 面板上「本地代理」一行会显示探测结果（例如 `127.0.0.1:26561（本地代理）`）；通道也可以手动锁成「Serveo（代理）」。
 
-两条都是免注册的临时域名，重启程序会重新分配；token 仍是唯一凭据，地址泄露也进不来。
+三条都是免注册的临时域名，重启程序会重新分配；token 仍是唯一凭据，地址泄露也进不来。
 安卓遥控 App（`TurboFetch-Remote`）设置页填整段地址即可，支持 `http://IP:端口` 和 `https://域名` 两种形式。
 
 ### 设备列表（配对一次，以后点一下就重连）
