@@ -25,7 +25,8 @@ function renderLogs(logs) {
     const cls = l.status === "ok" ? "ok" : "bad";
     const time = new Date(l.at || Date.now()).toLocaleTimeString();
     const name = (l.url || "").split("/").pop() || l.url || "";
-    li.innerHTML = `<div class="${cls}">${escapeHtml(l.source || "")} · ${escapeHtml(l.status)}</div>` +
+    const tag = l.via ? ` · ${escapeHtml(l.via)}` : "";
+    li.innerHTML = `<div class="${cls}">${escapeHtml(l.source || "")}${tag} · ${escapeHtml(l.status)}</div>` +
       `<div class="meta">${escapeHtml(name)}</div><div class="meta">${time}${l.err ? " · " + escapeHtml(l.err) : ""}</div>`;
     ul.appendChild(li);
   });

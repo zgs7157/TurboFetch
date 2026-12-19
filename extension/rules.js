@@ -9,16 +9,18 @@ const TF_RULES = [
     id: "baidu",
     label: "百度网盘",
     pageHosts: ["pan.baidu.com", "yun.baidu.com", "eyun.baidu.com"],
+    webHosts: ["pan.baidu.com", "yun.baidu.com", "eyun.baidu.com"],
     cookieDomains: [".baidu.com"],
     referer: "https://pan.baidu.com/",
-    // pcs / bcebos CDN 上的文件直链
-    dlinkPattern: /^https?:\/\/([\w-]+\.)*(pcs\.baidu\.com|d\.pcs\.baidu\.com|bcebos\.com)\//i,
+    // pcs / bcebos / baidupcs CDN 上的文件直链（油猴脚本签发的直链常落在 baidupcs.com）
+    dlinkPattern: /^https?:\/\/([\w-]+\.)*(pcs\.baidu\.com|baidupcs\.com|bcebos\.com)\//i,
     apiKeywords: ["sharedownload", "dlink", "/download", "pcs/file", "streaming"]
   },
   {
     id: "quark",
     label: "夸克网盘",
     pageHosts: ["quark.cn", "pan.quark.cn", "drive.quark.cn", "quark.com"],
+    webHosts: ["pan.quark.cn", "drive.quark.cn", "www.quark.cn", "quark.cn"],
     cookieDomains: [".quark.cn", ".quark.com"],
     referer: "https://pan.quark.cn/",
     dlinkPattern: /^https?:\/\/([\w-]+\.)*(quark\.cn|quark\.com|uc\.cn|alicdn\.com)\//i,
@@ -28,15 +30,18 @@ const TF_RULES = [
     id: "alipan",
     label: "阿里云盘",
     pageHosts: ["alipan.com", "www.alipan.com", "aliyundrive.com", "www.aliyundrive.com"],
+    webHosts: ["www.alipan.com", "alipan.com", "www.aliyundrive.com", "aliyundrive.com", "auth.alipan.com", "passport.aliyundrive.com"],
     cookieDomains: [".alipan.com", ".aliyundrive.com"],
     referer: "https://www.alipan.com/",
-    dlinkPattern: /^https?:\/\/([\w-]+\.)*(alipan\.com|aliyundrive\.com|aliyuncs\.com|alicloudcdn\.com)\//i,
+    // 阿里云盘直链会落在 aliyundrive.net / alicloudccp.com 的 CDN 上
+    dlinkPattern: /^https?:\/\/([\w-]+\.)*(alipan\.com|aliyundrive\.com|aliyundrive\.net|aliyuncs\.com|alicloudccp\.com|alicloudcdn\.com)\//i,
     apiKeywords: ["download", "dlink", "streams", "/file/", "preview"]
   },
   {
     id: "115",
     label: "115 网盘",
     pageHosts: ["115.com", "pan.115.com", "115cdn.com"],
+    webHosts: ["115.com", "www.115.com", "pan.115.com"],
     cookieDomains: [".115.com"],
     referer: "https://115.com/",
     dlinkPattern: /^https?:\/\/([\w-]+\.)*(115\.com|115cdn\.com|115\.com)\//i,
@@ -62,6 +67,15 @@ function tfRuleForUrl(urlStr) {
 function tfMatchDlink(urlStr) {
   if (!/^https?:\/\//i.test(urlStr || "")) return null;
   return TF_RULES.find((r) => r.dlinkPattern.test(urlStr)) || null;
+}
+
+/* 是否网盘网页/接口所在的站点（不是文件 CDN）。
+ * 这类 URL 虽然可能落在 dlinkPattern 的域名后缀里（如 pan.quark.cn、www.alipan.com），
+ * 但它们是页面或 API，不能当直链推送；下载跳转后落到 CDN 域名才算。 */
+function tfIsWebHost(urlStr) {
+  let host = "";
+  try { host = new URL(urlStr).hostname.toLowerCase(); } catch (e) { return false; }
+  return TF_RULES.some((r) => (r.webHosts || []).some((h) => host === h.toLowerCase()));
 }
 
 /* 页面静态资源扩展名：图片 / 样式 / 脚本 / 字体 / 配置数据，一律不作为下载直链。

@@ -213,6 +213,17 @@ TurboFetch.exe "magnet:?xt=urn:btih:..."
 4. 点扩展图标，填入服务地址和 token，保存，「测试连接」显示在线即可；
 5. 登录网盘网页，在页面上点下载，抓到的直链会自动进下载器队列；页面右下角也有「推送到 TurboFetch」按钮可手动兜底。
 
+**配合油猴脚本（Tampermonkey）使用**
+
+已安装 Tampermonkey 并且装了网盘直链类的油猴脚本（例如 LinkSwift 网盘直链下载助手、神速 Down、网盘直链下载助手等）时，在脚本的「直接下载」按钮上点一下即可直接进 TurboFetch 下载器：
+
+- 脚本用 `<a>` / `window.open` 触发直链：页面主线程钩子捕获点击并立即推送，右下角按钮会闪一下「✓ 已推送到 TurboFetch」；
+- 脚本用 `GM_download` 或浏览器下载接口：扩展的 `downloads` 监听兜底捕获；推送成功后会自动取消浏览器自带的那份重复下载（下载器离线时不取消，保留浏览器原下载）；
+- 脚本先请求网盘 API 再 302 到 CDN：等 `finalUrl` 落到 CDN 后再推，不会把 `pan.quark.cn/api/...` 这类接口地址当直链；
+- 直链规则已覆盖 `*.baidupcs.com`、`*.aliyundrive.net`、`*.alicloudccp.com` 等油猴脚本常见 CDN 域名。
+
+> 扩展升级到 1.5.0 新增了 `downloads` 权限，重新加载扩展即可（Edge 扩展管理页点「重新加载」或删掉旧版重新「加载解压缩的扩展」）。
+
 **机制与边界**
 
 - 下载器在 `127.0.0.1` 起一个本地服务，token 首次启动随机生成并存在 `config.json`，只认本机回环地址，不对外暴露；

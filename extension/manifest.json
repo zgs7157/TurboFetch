@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "TurboFetch 网盘助手",
-  "version": "1.4.0",
-  "description": "在网盘页面提取下载直链与 Cookie，自动推送到本机 TurboFetch 下载器入队。",
+  "version": "1.5.0",
+  "description": "在网盘页面提取下载直链与 Cookie，自动推送到本机 TurboFetch 下载器入队；兼容油猴脚本（Tampermonkey）的「直接下载」。",
   "permissions": [
     "cookies",
     "storage",
     "activeTab",
     "scripting",
-    "webRequest"
+    "webRequest",
+    "downloads"
   ],
   "host_permissions": [
     "*://*.pan.baidu.com/*",
@@ -16,13 +17,17 @@
     "*://*.eyun.baidu.com/*",
     "*://*.pcs.baidu.com/*",
     "*://*.d.pcs.baidu.com/*",
+    "*://*.baidupcs.com/*",
     "*://*.bcebos.com/*",
     "*://*.quark.cn/*",
     "*://*.quark.com/*",
     "*://*.uc.cn/*",
     "*://*.alipan.com/*",
     "*://*.aliyundrive.com/*",
+    "*://*.aliyundrive.net/*",
     "*://*.aliyuncs.com/*",
+    "*://*.alicloudccp.com/*",
+    "*://*.alicloudcdn.com/*",
     "*://*.115.com/*",
     "*://*.115cdn.com/*",
     "http://127.0.0.1/*",

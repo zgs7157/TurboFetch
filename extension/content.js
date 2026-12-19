@@ -1,6 +1,7 @@
 /* TurboFetch 网盘助手 · content script。
- * 职责：读页面可见 Cookie、扫描本页资源条目里的直链、注入手动推送按钮；
- * 真正的请求拦截与 Cookie 补全在 background 完成。
+ * 职责：读页面可见 Cookie、扫描本页资源条目里的直链、接收油猴脚本/页面钩子上报的
+ * 直链并立即推送、注入手动推送按钮；真正的请求拦截、Cookie 补全与重复下载取消在
+ * background 完成。
  */
 "use strict";
 
@@ -10,42 +11,37 @@
 
   const seen = new Set();
   const pending = []; // MAIN world 钩子抓到、尚未推送的候选直链
+  let btnEl = null;
+  let flashTimer = null;
 
-  /* 从一段文本里抽出所有 http(s) 直链，按规则过滤。 */
-  function extractDlinks(text) {
-    if (!text) return [];
-    const re = /https?:\/\/[^\s"'\\<>()\]]+/g;
-    const out = [];
-    let m;
-    while ((m = re.exec(text)) !== null) {
-      const url = m[0].replace(/[.,;，。；]+$/, "");
-      if (tfMatchDlink(url) && !tfIsStaticAsset(url) && !seen.has(url)) out.push(url);
-    }
-    return out;
+  function flash(text, ms) {
+    if (!btnEl) return;
+    btnEl.textContent = text;
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
+      if (btnEl) btnEl.textContent = "⤓ 推送到 TurboFetch";
+    }, ms || 1800);
   }
 
-  /* 扫描 performance 资源条目里的直链。 */
-  function scanResources() {
-    const urls = (performance.getEntriesByType("resource") || [])
-      .map((e) => e.name)
-      .filter((u) => tfIsCandidate(u));
-    return urls.filter((u) => !seen.has(u));
+  function send(payload, cb) {
+    try {
+      chrome.runtime.sendMessage(Object.assign({ source: rule.label }, payload), (resp) => {
+        // 读一下 lastError，避免扩展重载时控制台刷 "Unchecked runtime.lastError"
+        const err = chrome.runtime.lastError;
+        if (cb) cb(err ? null : resp);
+      });
+    } catch (e) { /* 扩展重载期间忽略 */ }
   }
 
-  /* 接收 MAIN world 钩子从 fetch/XHR 响应里抓到的直链。 */
-  window.addEventListener("message", (e) => {
-    if (e.source !== window || !e.data || !e.data.__tf) return;
-    (e.data.urls || []).forEach((u) => {
-      if (!seen.has(u) && !pending.includes(u)) pending.push(u);
-    });
-  });
-
-  function send(payload) {
-    try { chrome.runtime.sendMessage(Object.assign({ source: rule.label }, payload)); }
-    catch (e) { /* 扩展重载期间忽略 */ }
+  function describeResult(resp) {
+    if (!resp) return "推送失败：扩展后台未响应";
+    if (resp.unauthorized) return "推送失败：token 不一致";
+    if (resp.offline) return "未连上 TurboFetch，请先打开电脑端";
+    if (resp.pushed > 0) return `✓ 已推送到 TurboFetch（${resp.pushed} 条）`;
+    return "已在队列中（重复直链已忽略）";
   }
 
-  function reportUrls(urls, filename) {
+  function reportUrls(urls, filename, auto, via) {
     if (!urls.length) return;
     urls.forEach((u) => seen.add(u));
     send({
@@ -53,9 +49,28 @@
       urls: urls,
       filename: filename || "",
       pageUrl: location.href,
-      documentCookie: document.cookie || ""
+      documentCookie: document.cookie || "",
+      via: via || ""
+    }, (resp) => {
+      if (auto) flash(describeResult(resp), 2600);
     });
   }
+
+  /* 接收 MAIN world 钩子上报：
+   * - auto:true（点击直链 / window.open，多为油猴脚本的「直接下载」）→ 立即推送；
+   * - 其他（fetch/XHR 响应里扫到的候选）→ 先进 pending，等用户点浮动按钮再推。 */
+  window.addEventListener("message", (e) => {
+    if (e.source !== window || !e.data || !e.data.__tf) return;
+    const fresh = (e.data.urls || []).filter(
+      (u) => !seen.has(u) && tfIsCandidate(u) && !tfIsWebHost(u)
+    );
+    if (!fresh.length) return;
+    if (e.data.auto) {
+      reportUrls(fresh, e.data.filename || "", true, e.data.via || "油猴脚本");
+    } else {
+      fresh.forEach((u) => { if (!pending.includes(u)) pending.push(u); });
+    }
+  });
 
   /* 页面可见 Cookie 先报给 background 缓存（HttpOnly 的由 background 用 cookies API 补）。 */
   send({ type: "page-cookie", pageUrl: location.href, documentCookie: document.cookie || "" });
@@ -72,18 +87,16 @@
       "background:#3fb950", "color:#0d1117", "font:600 13px/1.4 system-ui,sans-serif",
       "box-shadow:0 6px 18px rgba(0,0,0,.35)"
     ].join(";");
+    btnEl = btn;
     btn.addEventListener("click", () => {
       const urls = [...pending, ...scanResources()].filter(
         (u, i, a) => a.indexOf(u) === i && !seen.has(u)
       );
       if (urls.length) {
-        reportUrls(urls, "");
+        reportUrls(urls, "", true, "手动推送");
         pending.length = 0;
-        btn.textContent = `✓ 已推送 ${urls.length} 条`;
-        setTimeout(() => (btn.textContent = "⤓ 推送到 TurboFetch"), 1600);
       } else {
-        btn.textContent = "未抓到直链，请先在页面点一次下载";
-        setTimeout(() => (btn.textContent = "⤓ 推送到 TurboFetch"), 1800);
+        flash("未抓到直链，请先在页面点一次下载", 2200);
       }
     });
     document.documentElement.appendChild(btn);
@@ -95,12 +108,8 @@
     mountButton();
   }
 
-  /* 加载完成后不自动上报：页面资源列表多为静态资源与接口请求，容易误报；
-   * 真实文件直链由 background 的 webRequest 兜底，或点浮动按钮手动推送。 */
-
-
   /* 暴露给页面手动触发（备用）。 */
   window.__turbofetchCapture = function (filename) {
-    reportUrls(scanResources(), filename || "");
+    reportUrls(scanResources(), filename || "", true, "页面手动");
   };
 })();
